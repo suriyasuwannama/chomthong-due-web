@@ -1,6 +1,6 @@
-import { AlertCircle, Clock, FilePlus2, Search, Trash2, X } from 'lucide-react';
+import { AlertCircle, CheckCircle2, Clock, FilePlus2, Search, Trash2, X } from 'lucide-react';
 import { useMemo, useState } from 'react';
-import { DRUG_LIST } from '../types/due';
+import { DRUG_LIST, WARD_LIST } from '../types/due';
 import type {
   DatabaseSnapshot,
   DrugName,
@@ -9,7 +9,13 @@ import type {
   PendingMutation,
   UserRecord,
 } from '../types/due';
-import { appendSheetRows, serializeDue, serializePatient, updateSheetRow } from '../services/sheetsDb';
+import {
+  appendSheetRows,
+  loadAllDatabaseTabs,
+  serializeDue,
+  serializePatient,
+  updateSheetRow,
+} from '../services/sheetsDb';
 import {
   addDays,
   computeAgeFromBirthDate,
@@ -47,11 +53,15 @@ export function DueListView({
   const [hn, setHn] = useState('');
   const [fullName, setFullName] = useState('');
   const [sex, setSex] = useState('');
-  const [birthDate, setBirthDate] = useState('');
+  const [ageYear, setAgeYear] = useState('');
   const [vnAn, setVnAn] = useState('');
   const [doctorId, setDoctorId] = useState('');
   const [ward, setWard] = useState('');
   const [bed, setBed] = useState('');
+  const [carriedAllergy, setCarriedAllergy] = useState('');
+  const [carriedComorb, setCarriedComorb] = useState('');
+  const [lookupStatus, setLookupStatus] = useState<'idle' | 'searching' | 'found' | 'not_found'>('idle');
+  const [matchedPatient, setMatchedPatient] = useState<PatientRecord | null>(null);
   const [formError, setFormError] = useState('');
 
   const patientMap = useMemo(
@@ -102,13 +112,73 @@ export function DueListView({
       .sort((a, b) => (b.order_date || '').localeCompare(a.order_date || '') || b.due_id.localeCompare(a.due_id));
   }, [db.dues, currentUser, drugFilter, statusFilter, evalFilter, search, patientMap, userMap]);
 
+  const applyPatientAutofill = (
+    found: PatientRecord,
+    duesSource: DueRecord[]
+  ) => {
+    setMatchedPatient(found);
+    setFullName(found.full_name || '');
+    setSex(found.sex || '');
+    // Support both numeric age_year and legacy YYYY-MM-DD birth_date
+    const rawAge = (found.age_year || '').trim();
+    const resolvedAge = /^\d{4}-\d{2}-\d{2}$/.test(rawAge)
+      ? computeAgeFromBirthDate(rawAge)
+      : rawAge;
+
+    // Also pull latest known clinical basics (age fallback, ward, allergy, comorbidity) from prior DUE
+    const priorDue = duesSource
+      .filter((d) => d.hn === found.hn && d.fill_status !== 'deleted')
+      .sort((a, b) => (b.order_date || '').localeCompare(a.order_date || ''))[0];
+
+    setAgeYear(resolvedAge || priorDue?.age_year || '');
+    if (!ward && priorDue?.ward) setWard(priorDue.ward);
+    setCarriedAllergy(priorDue?.allergy || '');
+    setCarriedComorb(priorDue?.comorbidity || '');
+    setLookupStatus('found');
+  };
+
   const handleHnChange = (val: string) => {
     setHn(val);
-    const existing = patientMap.get(val.trim());
-    if (existing) {
-      setFullName(existing.full_name);
-      setSex(existing.sex);
-      setBirthDate(existing.birth_date);
+    const key = val.trim();
+    if (!key) {
+      setMatchedPatient(null);
+      setLookupStatus('idle');
+      return;
+    }
+    const localFound = patientMap.get(key);
+    if (localFound) {
+      applyPatientAutofill(localFound, db.dues);
+    } else {
+      setMatchedPatient(null);
+      setLookupStatus('idle');
+    }
+  };
+
+  const lookupPatientFromSheet = async (hnInput?: string) => {
+    const key = (hnInput ?? hn).trim();
+    if (!key) return;
+
+    const localFound = patientMap.get(key);
+    if (localFound) {
+      applyPatientAutofill(localFound, db.dues);
+      return;
+    }
+
+    // Query live Patients tab via backend so newly added patients in Google Sheet are found immediately
+    setLookupStatus('searching');
+    try {
+      const { snapshot } = await loadAllDatabaseTabs();
+      const freshFound = snapshot.patients.find((p) => p.hn.trim() === key);
+      if (freshFound) {
+        applyPatientAutofill(freshFound, snapshot.dues);
+      } else {
+        setMatchedPatient(null);
+        setCarriedAllergy('');
+        setCarriedComorb('');
+        setLookupStatus('not_found');
+      }
+    } catch {
+      setLookupStatus('idle');
     }
   };
 
@@ -125,11 +195,15 @@ export function DueListView({
     setHn('');
     setFullName('');
     setSex('');
-    setBirthDate('');
+    setAgeYear('');
     setVnAn('');
     setDoctorId(activeDoctors[0]?.user_id || '');
     setWard('');
     setBed('');
+    setCarriedAllergy('');
+    setCarriedComorb('');
+    setMatchedPatient(null);
+    setLookupStatus('idle');
     setFormError('');
   };
 
@@ -143,6 +217,7 @@ export function DueListView({
     setFormError('');
     const cleanHn = hn.trim();
     const cleanName = fullName.trim();
+    const cleanAge = ageYear.trim();
     if (!orderDate || !cleanHn || !cleanName || !doctorId) {
       setFormError('กรุณากรอก วันสั่งยา, HN, ชื่อ-นามสกุลผู้ป่วย และเลือกแพทย์เจ้าของใบ');
       return;
@@ -152,7 +227,7 @@ export function DueListView({
     const dueDate = addDays(orderDate, 3);
     const now = nowBkkIso();
     const drugDef = DRUG_LIST.find((d) => d.name === drug);
-    const existingPatient = patientMap.get(cleanHn);
+    const existingPatient = matchedPatient || patientMap.get(cleanHn) || null;
 
     const newDue: DueRecord = {
       due_id: dueId,
@@ -163,11 +238,11 @@ export function DueListView({
       vn_an: vnAn.trim(),
       doctor_id: doctorId,
       due_date: dueDate,
-      age_year: birthDate ? computeAgeFromBirthDate(birthDate) : '',
+      age_year: cleanAge,
       ward: ward.trim(),
       bed: bed.trim(),
-      allergy: '',
-      comorbidity: '',
+      allergy: carriedAllergy,
+      comorbidity: carriedComorb,
       weight_kg: '',
       height_cm: '',
       scr_mg_dl: '',
@@ -213,24 +288,43 @@ export function DueListView({
           hn: cleanHn,
           full_name: cleanName,
           sex,
-          birth_date: birthDate,
+          age_year: cleanAge,
           created_at: now,
           updated_at: now,
         };
 
+    // If existing patient's name/sex/age changed, update Patients record too
+    const updatedExistingPatient: PatientRecord | null =
+      existingPatient &&
+      (existingPatient.full_name !== cleanName ||
+        existingPatient.sex !== sex ||
+        existingPatient.age_year !== cleanAge)
+        ? {
+            ...existingPatient,
+            full_name: cleanName,
+            sex,
+            age_year: cleanAge,
+            updated_at: now,
+          }
+        : null;
+
     const docName = userMap.get(doctorId)?.name || doctorId;
+    const touchesPatients = Boolean(newPatient || updatedExistingPatient);
     onRequestMutation({
       title: 'ยืนยันสร้างใบ DUE ใหม่',
       actionDescription: `สร้างใบ DUE รหัส ${dueId} สำหรับยา ${drug} ผู้ป่วย HN ${cleanHn} (${cleanName}) มอบหมายให้ ${docName}`,
-      targetSheet: newPatient ? 'Patients, DUE' : 'DUE',
-      affectedCount: newPatient ? 2 : 1,
+      targetSheet: touchesPatients ? 'Patients, DUE' : 'DUE',
+      affectedCount: touchesPatients ? 2 : 1,
       detailLines: [
         `กำหนดแพทย์กรอกภายในวันที่: ${formatThaiDate(dueDate)}`,
         ...(newPatient ? [`เพิ่มทะเบียนผู้ป่วยใหม่ในชีต Patients (HN: ${cleanHn})`] : []),
+        ...(updatedExistingPatient ? [`อัปเดตข้อมูลผู้ป่วยในชีต Patients (HN: ${cleanHn})`] : []),
       ],
       execute: async () => {
         if (newPatient) {
           await appendSheetRows('Patients', [serializePatient(newPatient)]);
+        } else if (updatedExistingPatient) {
+          await updateSheetRow('Patients', cleanHn, serializePatient(updatedExistingPatient));
         }
         await appendSheetRows('DUE', [serializeDue(newDue)]);
         setShowCreateModal(false);
@@ -583,22 +677,53 @@ export function DueListView({
                     </span>
                   </div>
 
-                  <div className="field col-4">
+                  <div className="field col-6">
                     <label htmlFor="create-hn">
                       HN (รักษาเลข 0 นำหน้า) <span className="req-star">*</span>
                     </label>
-                    <input
-                      id="create-hn"
-                      className="input mono"
-                      type="text"
-                      placeholder="เช่น 0012345"
-                      value={hn}
-                      onChange={(e) => handleHnChange(e.target.value)}
-                      required
-                    />
+                    <div style={{ display: 'flex', gap: 6 }}>
+                      <input
+                        id="create-hn"
+                        className="input mono"
+                        type="text"
+                        placeholder="เช่น 0012345"
+                        value={hn}
+                        onChange={(e) => handleHnChange(e.target.value)}
+                        onBlur={() => {
+                          if (hn.trim().length >= 4 && lookupStatus === 'idle') {
+                            void lookupPatientFromSheet(hn);
+                          }
+                        }}
+                        required
+                      />
+                      <button
+                        id="btn-lookup-hn"
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => void lookupPatientFromSheet(hn)}
+                        disabled={!hn.trim() || lookupStatus === 'searching'}
+                      >
+                        <Search size={14} />
+                        {lookupStatus === 'searching' ? 'กำลังค้น...' : 'ค้นหา'}
+                      </button>
+                    </div>
+                    {lookupStatus === 'found' && (
+                      <span
+                        className="field-hint"
+                        style={{ color: 'var(--success-text)', display: 'inline-flex', alignItems: 'center', gap: 4 }}
+                      >
+                        <CheckCircle2 size={13} />
+                        พบข้อมูลในตาราง Patients แล้ว — เติมชื่อ เพศ อายุ ให้อัตโนมัติ
+                      </span>
+                    )}
+                    {lookupStatus === 'not_found' && (
+                      <span className="field-hint" style={{ color: 'var(--text-secondary)' }}>
+                        ยังไม่พบ HN นี้ในตาราง Patients — กรอกข้อมูลเพื่อบันทึกเป็นผู้ป่วยใหม่
+                      </span>
+                    )}
                   </div>
 
-                  <div className="field col-8">
+                  <div className="field col-6">
                     <label htmlFor="create-fullname">
                       ชื่อ-นามสกุลผู้ป่วย <span className="req-star">*</span>
                     </label>
@@ -611,11 +736,6 @@ export function DueListView({
                       onChange={(e) => setFullName(e.target.value)}
                       required
                     />
-                    {patientMap.has(hn.trim()) && (
-                      <span className="field-hint" style={{ color: 'var(--success-text)' }}>
-                        พบข้อมูลผู้ป่วยเดิมในทะเบียน Patients แล้ว
-                      </span>
-                    )}
                   </div>
 
                   <div className="field col-4">
@@ -633,13 +753,17 @@ export function DueListView({
                   </div>
 
                   <div className="field col-4">
-                    <label htmlFor="create-birthdate">วันเกิด (คำนวณอายุอัตโนมัติ)</label>
+                    <label htmlFor="create-age">อายุ (ปี)</label>
                     <input
-                      id="create-birthdate"
+                      id="create-age"
                       className="input"
-                      type="date"
-                      value={birthDate}
-                      onChange={(e) => setBirthDate(e.target.value)}
+                      type="number"
+                      min="0"
+                      max="130"
+                      step="1"
+                      placeholder="เช่น 65"
+                      value={ageYear}
+                      onChange={(e) => setAgeYear(e.target.value)}
                     />
                   </div>
 
@@ -655,19 +779,27 @@ export function DueListView({
                     />
                   </div>
 
-                  <div className="field col-6">
+                  <div className="field col-8">
                     <label htmlFor="create-ward">หอผู้ป่วย / แผนก (Ward)</label>
-                    <input
+                    <select
                       id="create-ward"
-                      className="input"
-                      type="text"
-                      placeholder="เช่น อายุรกรรมชาย, ICU, ER"
+                      className="select"
                       value={ward}
                       onChange={(e) => setWard(e.target.value)}
-                    />
+                    >
+                      <option value="">-- เลือกหอผู้ป่วย --</option>
+                      {WARD_LIST.map((w) => (
+                        <option key={w} value={w}>
+                          {w}
+                        </option>
+                      ))}
+                      {ward && !WARD_LIST.includes(ward as (typeof WARD_LIST)[number]) && (
+                        <option value={ward}>{ward}</option>
+                      )}
+                    </select>
                   </div>
 
-                  <div className="field col-6">
+                  <div className="field col-4">
                     <label htmlFor="create-bed">เตียง (Bed)</label>
                     <input
                       id="create-bed"

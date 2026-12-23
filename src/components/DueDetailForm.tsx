@@ -19,6 +19,7 @@ import {
   OUTCOME_OPTIONS,
   SPECIMEN_STATUS_OPTIONS,
   SPECIMEN_TYPES,
+  WARD_LIST,
 } from '../types/due';
 import type {
   CultureRecord,
@@ -569,18 +570,27 @@ export function DueDetailForm({
             <div className="field col-3">
               <label htmlFor="due-ward">หอผู้ป่วย / เตียง</label>
               <div style={{ display: 'flex', gap: 6 }}>
-                <input
+                <select
                   id="due-ward"
-                  className="input"
-                  placeholder="Ward"
+                  className="select"
                   disabled={!canFillDoctorSection}
                   value={form.ward}
                   onChange={(e) => setForm({ ...form, ward: e.target.value })}
-                />
+                >
+                  <option value="">-- เลือกหอผู้ป่วย --</option>
+                  {WARD_LIST.map((w) => (
+                    <option key={w} value={w}>
+                      {w}
+                    </option>
+                  ))}
+                  {form.ward && !WARD_LIST.includes(form.ward as (typeof WARD_LIST)[number]) && (
+                    <option value={form.ward}>{form.ward}</option>
+                  )}
+                </select>
                 <input
                   id="due-bed"
                   className="input"
-                  style={{ width: 82 }}
+                  style={{ width: 76, flexShrink: 0 }}
                   placeholder="เตียง"
                   disabled={!canFillDoctorSection}
                   value={form.bed}

@@ -217,6 +217,36 @@ export const DEESCALATE_CONFIRM_REASONS: Array<{
   },
 ];
 
+export const WARD_LIST = [
+  'อายุรกรรมชายสิริภูมิชั้น 2',
+  'อายุรกรรมหญิงสิริภูมิชั้น4',
+  'ENT-IMC',
+  'ฉุกเฉิน(Emergency)',
+  'EXT',
+  'ศัลยกรรม',
+  'HD1',
+  'HD2',
+  'ห้องคลอด',
+  'MICU',
+  'ออร์โธปิดิกส์',
+  'NICU',
+  'OPD',
+  'OR',
+  'กุมารเวชกรรม',
+  'PICU',
+  'SICU',
+  'พิเศษสิริภูมิชั้น5',
+  'พิเศษสิริภูมิชั้น6',
+  'พิเศษวชิรธารชั้น5',
+  'หอผู้ป่วยพิเศษชั้น 5 อาคารเฉลิมพระเกียรติ 88 พรรษา',
+  'HOME WARD',
+  'ODS',
+  'Stroke Units',
+  'สูตินรีเวชกรรมและทารกแรกเกิด',
+  'จิตเวช',
+  'Others',
+] as const;
+
 export interface UserRecord {
   _rowIndex?: number;
   user_id: string;
@@ -232,7 +262,7 @@ export interface PatientRecord {
   hn: string;
   full_name: string;
   sex: string;
-  birth_date: string;
+  age_year: string;
   created_at: string;
   updated_at: string;
 }

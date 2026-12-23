@@ -61,7 +61,7 @@ export const SHEET_TABS = [
 ] as const;
 
 export function serializePatient(p: PatientRecord): string[] {
-  return [p.hn, p.full_name, p.sex || '', p.birth_date || '', p.created_at || '', p.updated_at || ''];
+  return [p.hn, p.full_name, p.sex || '', p.age_year || '', p.created_at || '', p.updated_at || ''];
 }
 
 export function serializeDue(d: DueRecord): string[] {
@@ -215,7 +215,7 @@ function parsePatients(rows: string[][]): PatientRecord[] {
       hn: (r[0] || '').trim(),
       full_name: (r[1] || '').trim(),
       sex: (r[2] || '').trim(),
-      birth_date: (r[3] || '').trim(),
+      age_year: (r[3] || '').trim(),
       created_at: (r[4] || '').trim(),
       updated_at: (r[5] || '').trim(),
     });

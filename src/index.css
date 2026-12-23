@@ -527,6 +527,7 @@ a:hover {
   display: flex;
   flex-direction: column;
   gap: 5px;
+  min-width: 0;
 }
 
 .field label {
@@ -544,6 +545,8 @@ a:hover {
 .select,
 .textarea {
   width: 100%;
+  max-width: 100%;
+  min-width: 0;
   padding: 8px 11px;
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-sm);
