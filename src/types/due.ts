@@ -263,6 +263,7 @@ export interface PatientRecord {
   hn: string;
   full_name: string;
   sex: string;
+  birth_date: string;
   age_year: string;
   created_at: string;
   updated_at: string;

@@ -13,7 +13,7 @@ import type {
 } from '../types/due';
 import {
   appendSheetRows,
-  loadAllDatabaseTabs,
+  lookupPatientByHn,
   serializeDue,
   serializePatient,
   updateSheetRow,
@@ -155,8 +155,11 @@ export function DueListView({
     setMatchedPatient(found);
     setFullName(found.full_name || '');
     setSex(found.sex || '');
+    const rawBirth = (found.birth_date || '').trim();
     const rawAge = (found.age_year || '').trim();
-    const resolvedAge = /^\d{4}-\d{2}-\d{2}$/.test(rawAge)
+    const resolvedAge = rawBirth
+      ? computeAgeFromBirthDate(rawBirth)
+      : /^\d{4}-\d{2}-\d{2}$/.test(rawAge)
       ? computeAgeFromBirthDate(rawAge)
       : rawAge;
 
@@ -202,10 +205,9 @@ export function DueListView({
 
     setLookupStatus('searching');
     try {
-      const { snapshot } = await loadAllDatabaseTabs();
-      const freshFound = snapshot.patients.find((p) => p.hn.trim() === key);
+      const freshFound = await lookupPatientByHn(key);
       if (freshFound) {
-        applyPatientAutofill(freshFound, snapshot.dues);
+        applyPatientAutofill(freshFound, db.dues);
       } else {
         setMatchedPatient(null);
         setCarriedAllergy('');
@@ -400,21 +402,28 @@ export function DueListView({
           hn: cleanHn,
           full_name: cleanName,
           sex,
+          birth_date: '',
           age_year: cleanAge,
           created_at: now,
           updated_at: now,
         };
 
+    const existingAgeNeedsUpdate =
+      Boolean(existingPatient) &&
+      !existingPatient?.birth_date &&
+      existingPatient?.age_year !== cleanAge;
+
     const updatedExistingPatient: PatientRecord | null =
       existingPatient &&
       (existingPatient.full_name !== cleanName ||
         existingPatient.sex !== sex ||
-        existingPatient.age_year !== cleanAge)
+        existingAgeNeedsUpdate)
         ? {
             ...existingPatient,
             full_name: cleanName,
             sex,
-            age_year: cleanAge,
+            birth_date: existingPatient.birth_date || '',
+            age_year: existingPatient.birth_date ? existingPatient.age_year : cleanAge,
             updated_at: now,
           }
         : null;
@@ -1050,12 +1059,14 @@ export function DueListView({
                         style={{ color: 'var(--success-text)', display: 'inline-flex', alignItems: 'center', gap: 4 }}
                       >
                         <CheckCircle2 size={13} />
-                        พบข้อมูลในตาราง Patients แล้ว — เติมชื่อ เพศ อายุ ให้อัตโนมัติ
+                        {matchedPatient?.birth_date
+                          ? `พบข้อมูลแล้ว — คำนวณอายุจากวันเกิด (${formatThaiDate(matchedPatient.birth_date)}) ให้อัตโนมัติ`
+                          : 'พบข้อมูลในตาราง Patients แล้ว — เติมชื่อ เพศ อายุ ให้อัตโนมัติ'}
                       </span>
                     )}
                     {lookupStatus === 'not_found' && (
                       <span className="field-hint" style={{ color: 'var(--text-secondary)' }}>
-                        ยังไม่พบ HN นี้ในตาราง Patients — กรอกข้อมูลเพื่อบันทึกเป็นผู้ป่วยใหม่
+                        ยังไม่พบ HN นี้ในตาราง Patients — กรอกชื่อ เพศ และอายุได้เลย เพื่อบันทึกเป็นผู้ป่วยใหม่
                       </span>
                     )}
                   </div>

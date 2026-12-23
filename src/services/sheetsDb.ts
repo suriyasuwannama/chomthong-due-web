@@ -62,7 +62,15 @@ export const SHEET_TABS = [
 ] as const;
 
 export function serializePatient(p: PatientRecord): string[] {
-  return [p.hn, p.full_name, p.sex || '', p.age_year || '', p.created_at || '', p.updated_at || ''];
+  return [
+    p.hn,
+    p.full_name,
+    p.sex || '',
+    p.birth_date || '',
+    p.age_year || '',
+    p.created_at || '',
+    p.updated_at || '',
+  ];
 }
 
 export function serializeDue(d: DueRecord): string[] {
@@ -221,18 +229,39 @@ function parseUsers(rows: string[][]): UserRecord[] {
   }, []);
 }
 
-function parsePatients(rows: string[][]): PatientRecord[] {
-  return rows.slice(1).reduce<PatientRecord[]>((acc, r, i) => {
-    if (!r[0]) return acc;
-    acc.push({
-      _rowIndex: i + 2,
+export function parsePatientRow(r: string[], rowIndex?: number): PatientRecord {
+  // 7-column layout: hn, full_name, sex, birth_date, age_year, created_at, updated_at
+  if (r.length >= 7) {
+    return {
+      _rowIndex: rowIndex,
       hn: (r[0] || '').trim(),
       full_name: (r[1] || '').trim(),
       sex: (r[2] || '').trim(),
-      age_year: (r[3] || '').trim(),
-      created_at: (r[4] || '').trim(),
-      updated_at: (r[5] || '').trim(),
-    });
+      birth_date: (r[3] || '').trim(),
+      age_year: (r[4] || '').trim(),
+      created_at: (r[5] || '').trim(),
+      updated_at: (r[6] || '').trim(),
+    };
+  }
+  // Backward compatibility for legacy 6-column row
+  const col3 = (r[3] || '').trim();
+  const isIsoDate = /^\d{4}-\d{2}-\d{2}$/.test(col3);
+  return {
+    _rowIndex: rowIndex,
+    hn: (r[0] || '').trim(),
+    full_name: (r[1] || '').trim(),
+    sex: (r[2] || '').trim(),
+    birth_date: isIsoDate ? col3 : '',
+    age_year: isIsoDate ? '' : col3,
+    created_at: (r[4] || '').trim(),
+    updated_at: (r[5] || '').trim(),
+  };
+}
+
+function parsePatients(rows: string[][]): PatientRecord[] {
+  return rows.slice(1).reduce<PatientRecord[]>((acc, r, i) => {
+    if (!r[0]) return acc;
+    acc.push(parsePatientRow(r, i + 2));
     return acc;
   }, []);
 }
@@ -463,6 +492,22 @@ export async function loadAllDatabaseTabs(): Promise<{
       continuations: parseContinuations(t.Continuation || []),
     },
   };
+}
+
+export async function lookupPatientByHn(hn: string): Promise<PatientRecord | null> {
+  const clean = hn.trim();
+  if (!clean) return null;
+  const res = await callGasApi<
+    GasResponseBase & {
+      found: boolean;
+      patient: string[] | null;
+    }
+  >({
+    action: 'lookupPatient',
+    hn: clean,
+  });
+  if (!res.found || !res.patient) return null;
+  return parsePatientRow(res.patient);
 }
 
 export async function appendSheetRows(

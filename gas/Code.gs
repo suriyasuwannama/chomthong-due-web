@@ -15,6 +15,7 @@
 const SPREADSHEET_ID = '1npsfhQj-XztkkWlg32NCo0ztpJWUYS8t86vC9omD-L8';
 const SESSION_TTL_SECONDS = 21600; // 6 ชั่วโมง (ค่าสูงสุดของ CacheService)
 const MASTER_CACHE_TTL_SECONDS = 300; // แคช Master Data 5 นาที
+const PATIENT_CACHE_TTL_SECONDS = 21600; // แคชข้อมูลผู้ป่วยที่ถูกใช้งาน 6 ชั่วโมง
 
 const TABS = {
   USERS: 'Users',
@@ -60,7 +61,7 @@ function doGet() {
   return jsonOut_({
     ok: true,
     service: 'Chomthong Hospital DUE Backend API',
-    version: '2.0',
+    version: '2.1',
     spreadsheetId: SPREADSHEET_ID,
   });
 }
@@ -75,7 +76,7 @@ function doPost(e) {
     const action = String(body.action || '').trim();
 
     if (action === 'ping') {
-      return jsonOut_({ ok: true, service: 'Chomthong Hospital DUE Backend API' });
+      return jsonOut_({ ok: true, service: 'Chomthong Hospital DUE Backend API', version: '2.1' });
     }
     if (action === 'login') {
       return jsonOut_(handleLogin_(body));
@@ -97,6 +98,8 @@ function doPost(e) {
     switch (action) {
       case 'bootstrap':
         return jsonOut_(handleBootstrap_(session));
+      case 'lookupPatient':
+        return jsonOut_(handleLookupPatient_(session, body));
       case 'appendRows':
         return jsonOut_(handleAppendRows_(session, body));
       case 'updateRow':
@@ -337,6 +340,165 @@ function invalidateMasterCache_() {
   CacheService.getScriptCache().remove('due_master_v1');
 }
 
+/* ==================== Fast Patient Lookup & Cache (supports 330K+ rows) ==================== */
+
+function patientCacheKey_(hn) {
+  return 'due_pt_' + String(hn || '').trim();
+}
+
+function escapeRegex_(str) {
+  return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function cachePatientRow_(rowValues) {
+  if (!rowValues || !rowValues[0]) return;
+  try {
+    CacheService.getScriptCache().put(
+      patientCacheKey_(rowValues[0]),
+      JSON.stringify(rowValues),
+      PATIENT_CACHE_TTL_SECONDS
+    );
+  } catch (err) {
+    // ignore cache error
+  }
+}
+
+function findPatientRowByHn_(sheet, hn) {
+  const cleanHn = String(hn || '').trim();
+  if (!cleanHn) return null;
+  const lastRow = sheet.getLastRow();
+  if (lastRow < 2) return null;
+  const lastCol = Math.max(sheet.getLastColumn(), 7);
+  const hit = sheet
+    .getRange(2, 1, lastRow - 1, 1)
+    .createTextFinder(cleanHn)
+    .matchEntireCell(true)
+    .findNext();
+  if (!hit) return null;
+  const rowNum = hit.getRow();
+  const rowData = sheet.getRange(rowNum, 1, 1, lastCol).getDisplayValues()[0];
+  return { rowNum: rowNum, rowData: rowData };
+}
+
+/**
+ * อ่านข้อมูลผู้ป่วยเฉพาะ HN ที่ถูกใช้งานในใบ DUE (ใช้ CacheService + TextFinder แทนการโหลดทั้ง 330,000+ แถว)
+ */
+function readPatientsForHns_(hnList) {
+  const sheet = getSpreadsheet_().getSheetByName(TABS.PATIENTS);
+  const defaultHeader = ['hn', 'full_name', 'sex', 'birth_date', 'age_year', 'created_at', 'updated_at'];
+  if (!sheet) return [defaultHeader];
+  const lastRow = sheet.getLastRow();
+  const lastCol = Math.max(sheet.getLastColumn(), 7);
+  const header = lastRow >= 1 ? sheet.getRange(1, 1, 1, lastCol).getDisplayValues()[0] : defaultHeader;
+
+  const uniqueMap = {};
+  const uniqueHns = [];
+  for (var i = 0; i < hnList.length; i++) {
+    var h = String(hnList[i] || '').trim();
+    if (h && !uniqueMap[h]) {
+      uniqueMap[h] = true;
+      uniqueHns.push(h);
+    }
+  }
+  if (uniqueHns.length === 0 || lastRow < 2) {
+    return [header];
+  }
+
+  // ถ้าตารางมีไม่เกิน 2,000 แถว อ่านตรงๆ ได้เลยเร็วกว่า
+  if (lastRow <= 2000) {
+    const all = sheet.getRange(1, 1, lastRow, lastCol).getDisplayValues();
+    const outSmall = [all[0]];
+    for (var s = 1; s < all.length; s++) {
+      var shn = String(all[s][0] || '').trim();
+      if (uniqueMap[shn]) outSmall.push(all[s]);
+    }
+    return outSmall;
+  }
+
+  const cache = CacheService.getScriptCache();
+  const rowsByHn = {};
+  const missingHns = [];
+
+  // 1. ตรวจ CacheService แบบ batch (ทีละ 100 keys)
+  for (var c = 0; c < uniqueHns.length; c += 100) {
+    var slice = uniqueHns.slice(c, c + 100);
+    var keys = slice.map(patientCacheKey_);
+    var cached = cache.getAll(keys);
+    for (var j = 0; j < slice.length; j++) {
+      var raw = cached[keys[j]];
+      if (raw) {
+        try {
+          rowsByHn[slice[j]] = JSON.parse(raw);
+          continue;
+        } catch (err) {
+          // fallback to sheet lookup
+        }
+      }
+      missingHns.push(slice[j]);
+    }
+  }
+
+  // 2. ค้นหา HN ที่ยังไม่ติดแคชด้วย TextFinder (regex batch ทีละ 40 HN)
+  if (missingHns.length > 0) {
+    const colRange = sheet.getRange(2, 1, lastRow - 1, 1);
+    const toCache = {};
+    for (var m = 0; m < missingHns.length; m += 40) {
+      var grp = missingHns.slice(m, m + 40);
+      var pattern = '^(' + grp.map(escapeRegex_).join('|') + ')$';
+      var matches = colRange
+        .createTextFinder(pattern)
+        .useRegularExpression(true)
+        .matchEntireCell(true)
+        .findAll();
+      for (var k = 0; k < matches.length; k++) {
+        var rNum = matches[k].getRow();
+        var rData = sheet.getRange(rNum, 1, 1, lastCol).getDisplayValues()[0];
+        var foundHn = String(rData[0] || '').trim();
+        if (foundHn && !rowsByHn[foundHn]) {
+          rowsByHn[foundHn] = rData;
+          toCache[patientCacheKey_(foundHn)] = JSON.stringify(rData);
+        }
+      }
+    }
+    try {
+      if (Object.keys(toCache).length > 0) {
+        cache.putAll(toCache, PATIENT_CACHE_TTL_SECONDS);
+      }
+    } catch (err) {
+      // ignore cache put errors
+    }
+  }
+
+  const result = [header];
+  for (var u = 0; u < uniqueHns.length; u++) {
+    if (rowsByHn[uniqueHns[u]]) {
+      result.push(rowsByHn[uniqueHns[u]]);
+    }
+  }
+  return result;
+}
+
+function handleLookupPatient_(session, body) {
+  const cleanHn = String(body.hn || '').trim();
+  if (!cleanHn) {
+    return { ok: true, found: false, patient: null };
+  }
+  const sheet = getSpreadsheet_().getSheetByName(TABS.PATIENTS);
+  if (!sheet) {
+    return { ok: true, found: false, patient: null };
+  }
+  const hit = findPatientRowByHn_(sheet, cleanHn);
+  if (!hit) {
+    return { ok: true, found: false, patient: null };
+  }
+  cachePatientRow_(hit.rowData);
+  return {
+    ok: true,
+    found: true,
+    patient: hit.rowData,
+  };
+}
+
 function handleBootstrap_(session) {
   const isDoctor = session.role === 'doctor';
   const allUsers = readUsersInternal_();
@@ -355,19 +517,26 @@ function handleBootstrap_(session) {
   });
 
   const dueAll = readTabDisplayValues_(TABS.DUE);
-  const patientsAll = readTabDisplayValues_(TABS.PATIENTS);
   const culturesAll = readTabDisplayValues_(TABS.CULTURES);
   const deEscAll = readTabDisplayValues_(TABS.DEESCALATE);
   const contAll = readTabDisplayValues_(TABS.CONTINUATION);
   const master = getCachedMasterData_();
 
   if (!isDoctor) {
+    const activeHns = [];
+    for (var a = 1; a < dueAll.length; a++) {
+      var fStatus = String(dueAll[a][42] || '').trim();
+      if (fStatus !== 'deleted') {
+        activeHns.push(String(dueAll[a][4] || '').trim());
+      }
+    }
+    const patientsFiltered = readPatientsForHns_(activeHns);
     return {
       ok: true,
       user: session,
       tables: {
         Users: usersRows,
-        Patients: patientsAll,
+        Patients: patientsFiltered,
         DUE: dueAll,
         Cultures: culturesAll,
         Organisms: master.Organisms,
@@ -381,7 +550,7 @@ function handleBootstrap_(session) {
 
   // แพทย์: กรองข้อมูลฝั่งเซิร์ฟเวอร์ให้เห็นเฉพาะใบของตัวเองเท่านั้น
   const allowedDueIds = {};
-  const allowedHns = {};
+  const allowedHnList = [];
 
   const dueFiltered = dueAll.length > 0 ? [dueAll[0]] : [];
   for (var i = 1; i < dueAll.length; i++) {
@@ -391,7 +560,7 @@ function handleBootstrap_(session) {
     if (docId === session.user_id && fillStatus !== 'deleted') {
       dueFiltered.push(row);
       allowedDueIds[String(row[0] || '').trim()] = true;
-      allowedHns[String(row[4] || '').trim()] = true;
+      allowedHnList.push(String(row[4] || '').trim());
     }
   }
 
@@ -409,7 +578,7 @@ function handleBootstrap_(session) {
     user: session,
     tables: {
       Users: usersRows,
-      Patients: filterBySet(patientsAll, 0, allowedHns),
+      Patients: readPatientsForHns_(allowedHnList),
       DUE: dueFiltered,
       Cultures: filterBySet(culturesAll, 1, allowedDueIds),
       Organisms: master.Organisms,
@@ -498,6 +667,11 @@ function handleAppendRows_(session, body) {
     const range = sheet.getRange(startRow, 1, normalized.length, width);
     range.setNumberFormat('@');
     range.setValues(normalized);
+    if (tabName === TABS.PATIENTS) {
+      for (var p = 0; p < normalized.length; p++) {
+        cachePatientRow_(normalized[p]);
+      }
+    }
     if (tabName === TABS.DOSE_RULES || tabName === TABS.ORGANISMS || tabName === TABS.INDICATIONS) {
       invalidateMasterCache_();
     }
@@ -508,9 +682,26 @@ function handleAppendRows_(session, body) {
 }
 
 function findRowByKey_(sheet, keyColIdx, keyValue) {
+  const lastRow = sheet.getLastRow();
+  if (lastRow < 2) return null;
+  const cleanKey = String(keyValue).trim();
+
+  // ตารางขนาดใหญ่ (เช่น Patients 330,000+ แถว) ใช้ TextFinder ค้นหาฝั่งเซิร์ฟเวอร์โดยตรง
+  if (lastRow > 1000) {
+    const hit = sheet
+      .getRange(2, keyColIdx + 1, lastRow - 1, 1)
+      .createTextFinder(cleanKey)
+      .matchEntireCell(true)
+      .findNext();
+    if (!hit) return null;
+    const rNum = hit.getRow();
+    const lastCol = Math.max(sheet.getLastColumn(), 1);
+    return { rowNum: rNum, rowData: sheet.getRange(rNum, 1, 1, lastCol).getDisplayValues()[0] };
+  }
+
   const values = sheet.getDataRange().getDisplayValues();
   for (var i = 1; i < values.length; i++) {
-    if (String(values[i][keyColIdx] || '').trim() === String(keyValue).trim()) {
+    if (String(values[i][keyColIdx] || '').trim() === cleanKey) {
       return { rowNum: i + 1, rowData: values[i] };
     }
   }
@@ -565,6 +756,9 @@ function handleUpdateRow_(session, body) {
     }
 
     writeRowPreservingText_(sheet, found.rowNum, finalValues);
+    if (tabName === TABS.PATIENTS) {
+      cachePatientRow_(finalValues);
+    }
     if (tabName === TABS.DOSE_RULES || tabName === TABS.ORGANISMS || tabName === TABS.INDICATIONS) {
       invalidateMasterCache_();
     }
@@ -594,6 +788,9 @@ function handleBatchUpdate_(session, body) {
       if (!found) throw new Error('ไม่พบรายการรหัส ' + keyValue + ' ในแท็บ ' + tabName);
       assertCanUpdateRow_(session, tabName, found.rowData);
       writeRowPreservingText_(sheet, found.rowNum, u.rowValues);
+      if (tabName === TABS.PATIENTS) {
+        cachePatientRow_(u.rowValues);
+      }
       count++;
     }
     return { ok: true, updated: count };
