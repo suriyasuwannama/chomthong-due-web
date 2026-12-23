@@ -709,15 +709,15 @@ a:hover {
 }
 
 .drug-sr-grid {
-  max-height: 190px;
+  max-height: 82px;
   overflow-y: auto;
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-sm);
-  padding: 8px;
+  padding: 6px;
   background: var(--bg-muted);
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
-  gap: 6px;
+  gap: 5px;
 }
 
 .drug-sr-row {

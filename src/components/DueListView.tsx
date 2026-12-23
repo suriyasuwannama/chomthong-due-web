@@ -46,10 +46,10 @@ export function DueListView({
   const [evalFilter, setEvalFilter] = useState('ALL');
   const [showCreateModal, setShowCreateModal] = useState(false);
 
-  // Create DUE modal state
+  // Create DUE modal state (supports selecting multiple drugs in one Visit)
   const [orderDate, setOrderDate] = useState(todayBkk());
   const [startDate, setStartDate] = useState(todayBkk());
-  const [drug, setDrug] = useState<DrugName>('Meropenem');
+  const [selectedDrugs, setSelectedDrugs] = useState<DrugName[]>(['Meropenem']);
   const [hn, setHn] = useState('');
   const [fullName, setFullName] = useState('');
   const [sex, setSex] = useState('');
@@ -119,19 +119,19 @@ export function DueListView({
     setMatchedPatient(found);
     setFullName(found.full_name || '');
     setSex(found.sex || '');
-    // Support both numeric age_year and legacy YYYY-MM-DD birth_date
     const rawAge = (found.age_year || '').trim();
     const resolvedAge = /^\d{4}-\d{2}-\d{2}$/.test(rawAge)
       ? computeAgeFromBirthDate(rawAge)
       : rawAge;
 
-    // Also pull latest known clinical basics (age fallback, ward, allergy, comorbidity) from prior DUE
     const priorDue = duesSource
       .filter((d) => d.hn === found.hn && d.fill_status !== 'deleted')
       .sort((a, b) => (b.order_date || '').localeCompare(a.order_date || ''))[0];
 
     setAgeYear(resolvedAge || priorDue?.age_year || '');
     if (!ward && priorDue?.ward) setWard(priorDue.ward);
+    if (!bed && priorDue?.bed) setBed(priorDue.bed);
+    if (!vnAn && priorDue?.vn_an) setVnAn(priorDue.vn_an);
     setCarriedAllergy(priorDue?.allergy || '');
     setCarriedComorb(priorDue?.comorbidity || '');
     setLookupStatus('found');
@@ -164,7 +164,6 @@ export function DueListView({
       return;
     }
 
-    // Query live Patients tab via backend so newly added patients in Google Sheet are found immediately
     setLookupStatus('searching');
     try {
       const { snapshot } = await loadAllDatabaseTabs();
@@ -187,11 +186,19 @@ export function DueListView({
     setStartDate(val);
   };
 
+  const toggleCreateDrug = (drugName: DrugName) => {
+    setSelectedDrugs((prev) =>
+      prev.includes(drugName)
+        ? prev.filter((d) => d !== drugName)
+        : [...prev, drugName]
+    );
+  };
+
   const resetCreateForm = () => {
     const t = todayBkk();
     setOrderDate(t);
     setStartDate(t);
-    setDrug('Meropenem');
+    setSelectedDrugs(['Meropenem']);
     setHn('');
     setFullName('');
     setSex('');
@@ -218,69 +225,87 @@ export function DueListView({
     const cleanHn = hn.trim();
     const cleanName = fullName.trim();
     const cleanAge = ageYear.trim();
+    const cleanVnAn = vnAn.trim();
+
     if (!orderDate || !cleanHn || !cleanName || !doctorId) {
       setFormError('กรุณากรอก วันสั่งยา, HN, ชื่อ-นามสกุลผู้ป่วย และเลือกแพทย์เจ้าของใบ');
       return;
     }
+    if (selectedDrugs.length === 0) {
+      setFormError('กรุณาเลือกยาต้านจุลชีพควบคุมอย่างน้อย 1 รายการ');
+      return;
+    }
 
-    const dueId = generateDueId(orderDate, drug, db.dues);
     const dueDate = addDays(orderDate, 3);
     const now = nowBkkIso();
-    const drugDef = DRUG_LIST.find((d) => d.name === drug);
     const existingPatient = matchedPatient || patientMap.get(cleanHn) || null;
 
-    const newDue: DueRecord = {
-      due_id: dueId,
-      order_date: orderDate,
-      start_date: startDate || orderDate,
-      drug,
-      hn: cleanHn,
-      vn_an: vnAn.trim(),
-      doctor_id: doctorId,
-      due_date: dueDate,
-      age_year: cleanAge,
-      ward: ward.trim(),
-      bed: bed.trim(),
-      allergy: carriedAllergy,
-      comorbidity: carriedComorb,
-      weight_kg: '',
-      height_cm: '',
-      scr_mg_dl: '',
-      crcl_ml_min: '',
-      dialysis: 'none',
-      diagnosis: '',
-      specimen_status: '',
-      infection_site: [],
-      indication_type: drugDef?.allowedTypes.length === 1 ? drugDef.allowedTypes[0] : '',
-      indications: [],
-      indication_other: '',
-      dose_value: '',
-      dose_unit: drugDef?.defaultUnit || 'mg',
-      interval: '',
-      loading_dose: '',
-      route: 'IV',
-      daily_dose_mg: '',
-      dose_category: '',
-      dose_status: '',
-      days_of_use: '',
-      stop_date: '',
-      outcome: '',
-      outcome_detail: '',
-      eval_indication: '',
-      eval_dose: '',
-      eval_duration: '',
-      evaluator_id: '',
-      eval_date: '',
-      pharmacist_note: '',
-      fill_status: 'pending',
-      eval_status: 'pending',
-      created_by: currentUser.user_id,
-      created_at: now,
-      filled_by: '',
-      filled_at: '',
-      updated_by: currentUser.user_id,
-      updated_at: now,
-    };
+    // If a sibling DUE in the same Visit (same HN + VN/AN) already has clinical data, prefill it!
+    const siblingSource = db.dues
+      .filter((d) => {
+        if (d.fill_status === 'deleted' || d.hn !== cleanHn) return false;
+        if (cleanVnAn) return d.vn_an === cleanVnAn;
+        return d.order_date === orderDate;
+      })
+      .sort((a, b) => (b.filled_at || b.updated_at || '').localeCompare(a.filled_at || a.updated_at || ''))[0];
+
+    const newDues: DueRecord[] = [];
+    for (const drugName of selectedDrugs) {
+      const dueId = generateDueId(orderDate, drugName, [...db.dues, ...newDues]);
+      const drugDef = DRUG_LIST.find((d) => d.name === drugName);
+      newDues.push({
+        due_id: dueId,
+        order_date: orderDate,
+        start_date: startDate || orderDate,
+        drug: drugName,
+        hn: cleanHn,
+        vn_an: cleanVnAn,
+        doctor_id: doctorId,
+        due_date: dueDate,
+        age_year: cleanAge || siblingSource?.age_year || '',
+        ward: ward.trim() || siblingSource?.ward || '',
+        bed: bed.trim() || siblingSource?.bed || '',
+        allergy: carriedAllergy || siblingSource?.allergy || '',
+        comorbidity: carriedComorb || siblingSource?.comorbidity || '',
+        weight_kg: siblingSource?.weight_kg || '',
+        height_cm: siblingSource?.height_cm || '',
+        scr_mg_dl: siblingSource?.scr_mg_dl || '',
+        crcl_ml_min: siblingSource?.crcl_ml_min || '',
+        dialysis: siblingSource?.dialysis || 'none',
+        diagnosis: siblingSource?.diagnosis || '',
+        specimen_status: siblingSource?.specimen_status || '',
+        infection_site: siblingSource?.infection_site ? [...siblingSource.infection_site] : [],
+        indication_type: drugDef?.allowedTypes.length === 1 ? drugDef.allowedTypes[0] : '',
+        indications: [],
+        indication_other: '',
+        dose_value: '',
+        dose_unit: drugDef?.defaultUnit || 'mg',
+        interval: '',
+        loading_dose: '',
+        route: 'IV',
+        daily_dose_mg: '',
+        dose_category: '',
+        dose_status: '',
+        days_of_use: '',
+        stop_date: '',
+        outcome: '',
+        outcome_detail: '',
+        eval_indication: '',
+        eval_dose: '',
+        eval_duration: '',
+        evaluator_id: '',
+        eval_date: '',
+        pharmacist_note: '',
+        fill_status: 'pending',
+        eval_status: 'pending',
+        created_by: currentUser.user_id,
+        created_at: now,
+        filled_by: '',
+        filled_at: '',
+        updated_by: currentUser.user_id,
+        updated_at: now,
+      });
+    }
 
     const newPatient: PatientRecord | null = existingPatient
       ? null
@@ -293,7 +318,6 @@ export function DueListView({
           updated_at: now,
         };
 
-    // If existing patient's name/sex/age changed, update Patients record too
     const updatedExistingPatient: PatientRecord | null =
       existingPatient &&
       (existingPatient.full_name !== cleanName ||
@@ -311,12 +335,15 @@ export function DueListView({
     const docName = userMap.get(doctorId)?.name || doctorId;
     const touchesPatients = Boolean(newPatient || updatedExistingPatient);
     onRequestMutation({
-      title: 'ยืนยันสร้างใบ DUE ใหม่',
-      actionDescription: `สร้างใบ DUE รหัส ${dueId} สำหรับยา ${drug} ผู้ป่วย HN ${cleanHn} (${cleanName}) มอบหมายให้ ${docName}`,
+      title: `ยืนยันสร้างใบ DUE ใหม่ (${newDues.length} ใบ)`,
+      actionDescription: `สร้างใบ DUE จำนวน ${newDues.length} ใบ (${selectedDrugs.join(', ')}) ผู้ป่วย HN ${cleanHn} (${cleanName}) มอบหมายให้ ${docName}`,
       targetSheet: touchesPatients ? 'Patients, DUE' : 'DUE',
-      affectedCount: touchesPatients ? 2 : 1,
+      affectedCount: newDues.length + (touchesPatients ? 1 : 0),
       detailLines: [
-        `กำหนดแพทย์กรอกภายในวันที่: ${formatThaiDate(dueDate)}`,
+        ...newDues.map((d) => `${d.due_id} — ${d.drug} (ครบกำหนด ${formatThaiDate(dueDate)})`),
+        ...(siblingSource
+          ? [`Prefill ข้อมูลคลินิกจากใบ ${siblingSource.due_id} ใน Visit เดียวกัน (แก้ไขได้ภายหลัง)`]
+          : []),
         ...(newPatient ? [`เพิ่มทะเบียนผู้ป่วยใหม่ในชีต Patients (HN: ${cleanHn})`] : []),
         ...(updatedExistingPatient ? [`อัปเดตข้อมูลผู้ป่วยในชีต Patients (HN: ${cleanHn})`] : []),
       ],
@@ -326,7 +353,7 @@ export function DueListView({
         } else if (updatedExistingPatient) {
           await updateSheetRow('Patients', cleanHn, serializePatient(updatedExistingPatient));
         }
-        await appendSheetRows('DUE', [serializeDue(newDue)]);
+        await appendSheetRows('DUE', newDues.map(serializeDue));
         setShowCreateModal(false);
       },
     });
@@ -609,25 +636,34 @@ export function DueListView({
                 )}
 
                 <div className="form-grid">
-                  <div className="field col-6">
-                    <label htmlFor="create-drug">
-                      ยาต้านจุลชีพควบคุม <span className="req-star">*</span>
+                  <div className="field col-12">
+                    <label>
+                      ยาต้านจุลชีพควบคุม (เลือกได้มากกว่า 1 รายการเพื่อสร้างพร้อมกันใน Visit เดียวกัน){' '}
+                      <span className="req-star">*</span>
                     </label>
-                    <select
-                      id="create-drug"
-                      className="select"
-                      value={drug}
-                      onChange={(e) => setDrug(e.target.value as DrugName)}
-                    >
-                      {DRUG_LIST.map((d) => (
-                        <option key={d.name} value={d.name}>
-                          {d.name} ({d.abbr})
-                        </option>
-                      ))}
-                    </select>
+                    <div className="choice-grid">
+                      {DRUG_LIST.map((d) => {
+                        const checked = selectedDrugs.includes(d.name);
+                        return (
+                          <label
+                            key={d.name}
+                            className={`choice-pill ${checked ? 'selected' : ''}`}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => toggleCreateDrug(d.name)}
+                            />
+                            <span>
+                              {d.shortLabel} ({d.abbr})
+                            </span>
+                          </label>
+                        );
+                      })}
+                    </div>
                   </div>
 
-                  <div className="field col-6">
+                  <div className="field col-12">
                     <label htmlFor="create-doctor">
                       แพทย์เจ้าของใบ <span className="req-star">*</span>
                     </label>
@@ -825,9 +861,9 @@ export function DueListView({
                   id="btn-submit-create-due"
                   type="submit"
                   className="btn btn-primary"
-                  disabled={activeDoctors.length === 0}
+                  disabled={activeDoctors.length === 0 || selectedDrugs.length === 0}
                 >
-                  สร้างใบ DUE
+                  สร้างใบ DUE{selectedDrugs.length > 1 ? ` (${selectedDrugs.length} ใบ)` : ''}
                 </button>
               </div>
             </form>

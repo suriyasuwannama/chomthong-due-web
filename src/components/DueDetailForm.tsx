@@ -9,6 +9,7 @@ import {
   Send,
   Stethoscope,
   Trash2,
+  X,
 } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import {
@@ -29,6 +30,7 @@ import type {
   DeEscalateRecord,
   DialysisType,
   DoseUnit,
+  DrugName,
   DrugRoute,
   DueRecord,
   EvalResult,
@@ -54,6 +56,7 @@ import {
   evaluateDoseAgainstRules,
   findSubFormsToCancelOnStop,
   formatThaiDate,
+  generateDueId,
   generateNextId,
   isFilledLate,
   isOverdue,
@@ -84,11 +87,61 @@ function makeEmptyOrganismDraft(): OrganismEntryDraft {
   };
 }
 
+function findAllVisitSiblings(due: DueRecord, allDues: DueRecord[]): DueRecord[] {
+  return allDues
+    .filter((d) => {
+      if (d.due_id === due.due_id || d.fill_status === 'deleted') return false;
+      if (d.hn !== due.hn) return false;
+      if (due.vn_an && d.vn_an) return d.vn_an === due.vn_an;
+      return d.order_date === due.order_date;
+    })
+    .sort((a, b) => (a.order_date || '').localeCompare(b.order_date || '') || a.due_id.localeCompare(b.due_id));
+}
+
+function findPrefillSource(due: DueRecord, siblings: DueRecord[]): DueRecord | null {
+  if (due.fill_status !== 'pending') return null;
+  const candidates = siblings
+    .filter(
+      (s) =>
+        s.fill_status === 'filled' ||
+        s.fill_status === 'draft' ||
+        Boolean(s.weight_kg || s.crcl_ml_min || s.diagnosis || s.infection_site.length > 0)
+    )
+    .sort((a, b) => (b.filled_at || b.updated_at || '').localeCompare(a.filled_at || a.updated_at || ''));
+  return candidates[0] || null;
+}
+
+function buildInitialDueForm(due: DueRecord, source: DueRecord | null): DueRecord {
+  if (!source) return due;
+  return {
+    ...due,
+    age_year: due.age_year || source.age_year,
+    ward: due.ward || source.ward,
+    bed: due.bed || source.bed,
+    allergy: due.allergy || source.allergy,
+    comorbidity: due.comorbidity || source.comorbidity,
+    weight_kg: due.weight_kg || source.weight_kg,
+    height_cm: due.height_cm || source.height_cm,
+    scr_mg_dl: due.scr_mg_dl || source.scr_mg_dl,
+    crcl_ml_min: due.crcl_ml_min || source.crcl_ml_min,
+    dialysis: due.dialysis && due.dialysis !== 'none' ? due.dialysis : source.dialysis,
+    diagnosis: due.diagnosis || source.diagnosis,
+    specimen_status: due.specimen_status || source.specimen_status,
+    infection_site:
+      due.infection_site.length > 0
+        ? due.infection_site
+        : due.drug === 'Ertapenem'
+        ? source.infection_site.filter((s) => s !== 'CNS')
+        : [...source.infection_site],
+  };
+}
+
 interface DueDetailFormProps {
   due: DueRecord;
   db: DatabaseSnapshot;
   currentUser: UserRecord;
   onBack: () => void;
+  onSelectDue: (dueId: string) => void;
   onRequestMutation: (mutation: PendingMutation) => void;
 }
 
@@ -97,11 +150,38 @@ export function DueDetailForm({
   db,
   currentUser,
   onBack,
+  onSelectDue,
   onRequestMutation,
 }: DueDetailFormProps) {
-  const [form, setForm] = useState<DueRecord>(due);
+  const allVisitSiblings = useMemo(
+    () => findAllVisitSiblings(due, db.dues),
+    [due, db.dues]
+  );
+
+  const visitSiblings = useMemo(
+    () =>
+      currentUser.role === 'doctor'
+        ? allVisitSiblings.filter((s) => s.doctor_id === currentUser.user_id)
+        : allVisitSiblings,
+    [allVisitSiblings, currentUser]
+  );
+
+  const prefillSource = useMemo(
+    () => findPrefillSource(due, allVisitSiblings),
+    [due, allVisitSiblings]
+  );
+
+  const [form, setForm] = useState<DueRecord>(() =>
+    buildInitialDueForm(due, prefillSource)
+  );
   const [validationError, setValidationError] = useState('');
   const [parentHintId, setParentHintId] = useState<string | null>(null);
+
+  // Add another drug in same Visit modal (Pharmacist)
+  const [showAddVisitModal, setShowAddVisitModal] = useState(false);
+  const [addVisitDrugs, setAddVisitDrugs] = useState<DrugName[]>([]);
+  const [addVisitOrderDate, setAddVisitOrderDate] = useState(todayBkk());
+  const [addVisitStartDate, setAddVisitStartDate] = useState(todayBkk());
 
   // Culture entry state (Pharmacist — supports multiple organisms, each with S / R drugs)
   const [specimenType, setSpecimenType] = useState<string>('Blood (H/C)');
@@ -124,10 +204,11 @@ export function DueDetailForm({
     [form.drug]
   );
 
-  const dueCultures = useMemo(
-    () => db.cultures.filter((c) => c.due_id === due.due_id),
-    [db.cultures, due.due_id]
-  );
+  // Share cultures across all DUE forms in the same Visit (HN + VN/AN)
+  const visitCultures = useMemo(() => {
+    const visitDueIds = new Set([due.due_id, ...allVisitSiblings.map((s) => s.due_id)]);
+    return db.cultures.filter((c) => visitDueIds.has(c.due_id));
+  }, [db.cultures, due.due_id, allVisitSiblings]);
 
   const availableSites = useMemo(
     () =>
@@ -467,6 +548,149 @@ export function DueDetailForm({
     });
   };
 
+  const buildStartDateDeEscUpdates = (newStartDate: string, now: string) => {
+    const newDeEscDue = addDays(newStartDate, 6);
+    return db.deEscalates
+      .filter(
+        (d) =>
+          d.due_id === due.due_id &&
+          (d.status === 'pending' || d.status === 'draft') &&
+          d.due_date !== newDeEscDue
+      )
+      .map((de) => ({
+        tabName: 'DeEscalate' as const,
+        keyValue: de.deesc_id,
+        rowValues: serializeDeEscalate({
+          ...de,
+          due_date: newDeEscDue,
+          updated_by: currentUser.user_id,
+          updated_at: now,
+        }),
+      }));
+  };
+
+  const handleSaveStartDate = () => {
+    const newStart = (form.start_date || '').trim();
+    if (!newStart) return;
+    const now = nowBkkIso();
+    const updatedDue: DueRecord = {
+      ...due,
+      start_date: newStart,
+      days_of_use: computeDaysOfUse(newStart, form.stop_date || due.stop_date),
+      updated_by: currentUser.user_id,
+      updated_at: now,
+    };
+    const deEscUpdates = buildStartDateDeEscUpdates(newStart, now);
+    const updates: Array<{
+      tabName: 'DUE' | 'DeEscalate';
+      keyValue: string;
+      rowValues: string[];
+    }> = [
+      { tabName: 'DUE', keyValue: due.due_id, rowValues: serializeDue(updatedDue) },
+      ...deEscUpdates,
+    ];
+
+    onRequestMutation({
+      title: 'ยืนยันแก้ไขวันเริ่มใช้ยา (start_date)',
+      actionDescription: `เปลี่ยนวันเริ่มใช้ยาของใบ DUE ${due.due_id} (${due.drug}) เป็นวันที่ ${formatThaiDate(newStart)}`,
+      targetSheet: deEscUpdates.length > 0 ? 'DUE, DeEscalate' : `DUE (${due.due_id})`,
+      affectedCount: updates.length,
+      detailLines: [
+        ...(updatedDue.days_of_use ? [`คำนวณระยะเวลาใช้ยาใหม่: ${updatedDue.days_of_use} วัน`] : []),
+        ...(deEscUpdates.length > 0
+          ? [`อัปเดตวันครบกำหนดใบ De-escalate (+6 วัน) เป็น ${formatThaiDate(addDays(newStart, 6))}`]
+          : []),
+      ],
+      execute: async () => {
+        await batchUpdateRanges(updates);
+      },
+    });
+  };
+
+  const handleAddSiblingDues = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (addVisitDrugs.length === 0 || !addVisitOrderDate) return;
+    const now = nowBkkIso();
+    const dueDate = addDays(addVisitOrderDate, 3);
+    const newDues: DueRecord[] = [];
+
+    for (const drugName of addVisitDrugs) {
+      const dueId = generateDueId(addVisitOrderDate, drugName, [...db.dues, ...newDues]);
+      const dDef = DRUG_LIST.find((d) => d.name === drugName);
+      newDues.push({
+        due_id: dueId,
+        order_date: addVisitOrderDate,
+        start_date: addVisitStartDate || addVisitOrderDate,
+        drug: drugName,
+        hn: due.hn,
+        vn_an: due.vn_an,
+        doctor_id: due.doctor_id,
+        due_date: dueDate,
+        age_year: form.age_year,
+        ward: form.ward,
+        bed: form.bed,
+        allergy: form.allergy,
+        comorbidity: form.comorbidity,
+        weight_kg: form.weight_kg,
+        height_cm: form.height_cm,
+        scr_mg_dl: form.scr_mg_dl,
+        crcl_ml_min: form.crcl_ml_min,
+        dialysis: form.dialysis,
+        diagnosis: form.diagnosis,
+        specimen_status: form.specimen_status,
+        infection_site:
+          drugName === 'Ertapenem'
+            ? form.infection_site.filter((s) => s !== 'CNS')
+            : [...form.infection_site],
+        indication_type: dDef?.allowedTypes.length === 1 ? dDef.allowedTypes[0] : '',
+        indications: [],
+        indication_other: '',
+        dose_value: '',
+        dose_unit: dDef?.defaultUnit || 'mg',
+        interval: '',
+        loading_dose: '',
+        route: 'IV',
+        daily_dose_mg: '',
+        dose_category: '',
+        dose_status: '',
+        days_of_use: '',
+        stop_date: '',
+        outcome: '',
+        outcome_detail: '',
+        eval_indication: '',
+        eval_dose: '',
+        eval_duration: '',
+        evaluator_id: '',
+        eval_date: '',
+        pharmacist_note: '',
+        fill_status: 'pending',
+        eval_status: 'pending',
+        created_by: currentUser.user_id,
+        created_at: now,
+        filled_by: '',
+        filled_at: '',
+        updated_by: currentUser.user_id,
+        updated_at: now,
+      });
+    }
+
+    onRequestMutation({
+      title: `ยืนยันเพิ่มใบ DUE ใน Visit เดียวกัน (${newDues.length} ใบ)`,
+      actionDescription: `สร้างใบ DUE เพิ่มสำหรับผู้ป่วย HN ${due.hn} (${patient?.full_name || '-'}) VN/AN ${due.vn_an || '-'} ยา: ${addVisitDrugs.join(', ')}`,
+      targetSheet: 'DUE',
+      affectedCount: newDues.length,
+      detailLines: [
+        ...newDues.map((d) => `${d.due_id} — ${d.drug} (ครบกำหนด ${formatThaiDate(dueDate)})`),
+        'Prefill ข้อมูลผู้ป่วยและข้อมูลคลินิก (น้ำหนัก ส่วนสูง ค่าไต วอร์ด แพ้ยา โรคประจำตัว Diagnosis ตำแหน่งติดเชื้อ) ให้เรียบร้อย สามารถแก้ไขได้',
+      ],
+      execute: async () => {
+        await appendSheetRows('DUE', newDues.map(serializeDue));
+        setShowAddVisitModal(false);
+        setAddVisitDrugs([]);
+      },
+    });
+  };
+
   const handleSavePharmacistEval = () => {
     const now = nowBkkIso();
     const today = todayBkk();
@@ -500,7 +724,9 @@ export function DueDetailForm({
       },
     ];
 
+    const canceledDeEscIds = new Set<string>();
     for (const de of subFormsToCancel.deEscalatesToCancel) {
+      canceledDeEscIds.add(de.deesc_id);
       cascadeUpdates.push({
         tabName: 'DeEscalate',
         keyValue: de.deesc_id,
@@ -511,6 +737,14 @@ export function DueDetailForm({
           updated_at: now,
         }),
       });
+    }
+    // Also sync start_date -> DeEscalate due_date if start_date was modified and DeEscalate wasn't canceled
+    if (form.start_date && form.start_date !== (due.start_date || due.order_date)) {
+      for (const u of buildStartDateDeEscUpdates(form.start_date, now)) {
+        if (!canceledDeEscIds.has(u.keyValue)) {
+          cascadeUpdates.push(u);
+        }
+      }
     }
     for (const ct of subFormsToCancel.continuationsToCancel) {
       cascadeUpdates.push({
@@ -533,9 +767,12 @@ export function DueDetailForm({
       title: 'ยืนยันบันทึกผลการประเมิน / วันหยุดยา (เภสัชกร)',
       actionDescription: `บันทึกผลการประเมินและติดตามการรักษาสำหรับใบ DUE ${due.due_id}`,
       targetSheet:
-        cancelCount > 0 ? 'DUE, DeEscalate / Continuation' : `DUE (${due.due_id})`,
+        cascadeUpdates.length > 1 ? 'DUE, DeEscalate / Continuation' : `DUE (${due.due_id})`,
       affectedCount: cascadeUpdates.length,
       detailLines: [
+        ...(form.start_date !== (due.start_date || due.order_date)
+          ? [`อัปเดตวันเริ่มใช้ยา: ${formatThaiDate(form.start_date)}`]
+          : []),
         ...(form.stop_date
           ? [`วันหยุดยา: ${formatThaiDate(form.stop_date)} (ใช้ยา ${liveDaysOfUse || '-'} วัน)`]
           : []),
@@ -552,6 +789,8 @@ export function DueDetailForm({
 
   const overdue = isOverdue(due.due_date, due.fill_status);
   const late = isFilledLate(due.due_date, due.filled_at, due.fill_status);
+  const startDateDirty =
+    Boolean(form.start_date) && form.start_date !== (due.start_date || due.order_date);
 
   return (
     <div>
@@ -608,11 +847,97 @@ export function DueDetailForm({
               <div>
                 สั่งยา: <strong>{formatThaiDate(due.order_date)}</strong>
               </div>
-              <div>
-                เริ่มยา: <strong>{formatThaiDate(due.start_date || due.order_date)}</strong>
-              </div>
+              {isPharmacist ? (
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 4, flexWrap: 'wrap' }}>
+                  <label htmlFor="due-start-date-edit" style={{ fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
+                    เริ่มยา:
+                  </label>
+                  <input
+                    id="due-start-date-edit"
+                    className="input"
+                    style={{ width: 155, padding: '4px 8px', fontSize: '0.84rem' }}
+                    type="date"
+                    value={form.start_date || form.order_date}
+                    onChange={(e) => setForm({ ...form, start_date: e.target.value })}
+                  />
+                  {startDateDirty && (
+                    <button
+                      id="btn-save-start-date"
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      onClick={handleSaveStartDate}
+                    >
+                      บันทึกวันเริ่มยา
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <div>
+                  เริ่มยา: <strong>{formatThaiDate(due.start_date || due.order_date)}</strong>
+                </div>
+              )}
             </div>
           </div>
+
+          {/* Sibling DUEs in same Visit + Pharmacist "+ เพิ่มยาอื่นใน Visit นี้" */}
+          {(visitSiblings.length > 0 || isPharmacist) && (
+            <div
+              style={{
+                marginTop: 14,
+                paddingTop: 12,
+                borderTop: '1px solid var(--border-subtle)',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 10,
+                flexWrap: 'wrap',
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', fontSize: '0.84rem' }}>
+                <span style={{ color: 'var(--text-muted)', fontWeight: 600 }}>
+                  ใบ DUE ใน Visit นี้{due.vn_an ? ` (${due.vn_an})` : ''}:
+                </span>
+                <span className="badge badge-info">{due.drug} (กำลังดู)</span>
+                {visitSiblings.map((sib) => (
+                  <button
+                    key={sib.due_id}
+                    type="button"
+                    className="btn btn-sm"
+                    style={{ padding: '3px 9px', fontSize: '0.8rem' }}
+                    onClick={() => onSelectDue(sib.due_id)}
+                  >
+                    <span>{sib.drug}</span>
+                    <span
+                      className={`badge ${
+                        sib.fill_status === 'filled' ? 'badge-success' : 'badge-warning'
+                      }`}
+                      style={{ fontSize: '0.7rem', padding: '0 5px' }}
+                    >
+                      {sib.fill_status === 'filled' ? 'กรอกแล้ว' : 'รอกรอก'}
+                    </span>
+                  </button>
+                ))}
+              </div>
+
+              {isPharmacist && (
+                <button
+                  id="btn-add-drug-same-visit"
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => {
+                    setAddVisitDrugs([]);
+                    setAddVisitOrderDate(todayBkk());
+                    setAddVisitStartDate(todayBkk());
+                    setShowAddVisitModal(true);
+                  }}
+                >
+                  <Plus size={14} />
+                  เพิ่มใบ DUE ยาอื่นใน Visit นี้
+                </button>
+              )}
+            </div>
+          )}
+
           {drugDef?.doseNote && (
             <div className="alert alert-info" style={{ marginTop: 14, marginBottom: 0 }}>
               <AlertCircle size={17} style={{ flexShrink: 0, marginTop: 2 }} />
@@ -638,6 +963,17 @@ export function DueDetailForm({
           )}
         </div>
         <div className="section-body">
+          {prefillSource && (
+            <div className="alert alert-info">
+              <CheckCircle2 size={18} style={{ flexShrink: 0, marginTop: 2 }} />
+              <div>
+                <strong>Prefill ข้อมูลคลินิกจากใบ {prefillSource.due_id} ({prefillSource.drug}) ใน Visit เดียวกันแล้ว</strong>{' '}
+                — สามารถตรวจสอบและแก้ไขข้อมูลได้ทุกช่อง (โดยเฉพาะค่า SCr / CrCl ล่าสุด) แล้วเลือกข้อบ่งใช้และขนาดยาของ{' '}
+                <strong>{due.drug}</strong> เพื่อส่งใบ DUE ได้เลย
+              </div>
+            </div>
+          )}
+
           {validationError && (
             <div className="alert alert-danger" role="alert">
               <AlertCircle size={18} style={{ flexShrink: 0, marginTop: 2 }} />
@@ -1165,12 +1501,14 @@ export function DueDetailForm({
             <FlaskConical size={18} color="#0f4c5c" />
             <h2>ส่วนที่ 2: ผลเพาะเชื้อและความไวต่อยา (Cultures — AMASS)</h2>
           </div>
-          <span className="badge badge-neutral">{dueCultures.length} รายการเชื้อ</span>
+          <span className="badge badge-neutral">
+            {visitCultures.length} รายการเชื้อ{allVisitSiblings.length > 0 ? ' (รวมใน Visit นี้)' : ''}
+          </span>
         </div>
         <div className="section-body">
-          {dueCultures.length === 0 ? (
+          {visitCultures.length === 0 ? (
             <p style={{ color: 'var(--text-muted)', fontSize: '0.9rem', marginBottom: isPharmacist ? 14 : 0 }}>
-              ยังไม่มีบันทึกผลเพาะเชื้อสำหรับใบ DUE นี้
+              ยังไม่มีบันทึกผลเพาะเชื้อสำหรับผู้ป่วยใน Visit นี้
             </p>
           ) : (
             <div className="table-wrap" style={{ marginBottom: isPharmacist ? 18 : 0 }}>
@@ -1186,17 +1524,29 @@ export function DueDetailForm({
                   </tr>
                 </thead>
                 <tbody>
-                  {dueCultures.map((c) => (
-                    <tr key={c.culture_id}>
-                      <td>
-                        <div style={{ fontWeight: 600 }}>
-                          {c.specimen_type}
-                          {c.specimen_other ? ` (${c.specimen_other})` : ''}
-                        </div>
-                        <div className="mono" style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
-                          {c.culture_id}
-                        </div>
-                      </td>
+                  {visitCultures.map((c) => {
+                    const sourceSibling =
+                      c.due_id !== due.due_id
+                        ? allVisitSiblings.find((s) => s.due_id === c.due_id)
+                        : undefined;
+                    return (
+                      <tr key={c.culture_id}>
+                        <td>
+                          <div style={{ fontWeight: 600 }}>
+                            {c.specimen_type}
+                            {c.specimen_other ? ` (${c.specimen_other})` : ''}
+                          </div>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', marginTop: 2 }}>
+                            <span className="mono" style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
+                              {c.culture_id}
+                            </span>
+                            {c.due_id !== due.due_id && (
+                              <span className="badge badge-neutral" style={{ fontSize: '0.72rem' }}>
+                                ร่วม Visit ({sourceSibling ? sourceSibling.drug : c.due_id})
+                              </span>
+                            )}
+                          </div>
+                        </td>
                       <td>
                         {c.organisms.length === 0 ? (
                           <span style={{ color: 'var(--text-muted)' }}>-</span>
@@ -1246,7 +1596,8 @@ export function DueDetailForm({
                       <td>{c.susceptibility_note || '-'}</td>
                       <td>{formatThaiDate(c.entered_date)}</td>
                     </tr>
-                  ))}
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -1395,11 +1746,11 @@ export function DueDetailForm({
                           />
                           <div
                             style={{
-                              maxHeight: 130,
+                              maxHeight: 74,
                               overflowY: 'auto',
                               border: '1px solid var(--border-subtle)',
                               borderRadius: 'var(--radius-sm)',
-                              padding: 7,
+                              padding: 6,
                               marginTop: 5,
                               display: 'flex',
                               flexWrap: 'wrap',
@@ -1762,6 +2113,158 @@ export function DueDetailForm({
           )}
         </div>
       </div>
+
+      {/* Modal: Add another drug DUE in the same Visit (Pharmacist) */}
+      {showAddVisitModal && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="add-visit-due-title"
+        >
+          <div className="modal-card" style={{ maxWidth: 600 }}>
+            <div className="modal-head">
+              <div>
+                <h2 id="add-visit-due-title">เพิ่มใบ DUE ยาอื่นใน Visit นี้</h2>
+                <p style={{ fontSize: '0.84rem', color: 'var(--text-secondary)', marginTop: 2 }}>
+                  ระบบจะ Prefill ข้อมูลผู้ป่วยและข้อมูลคลินิกจาก Visit นี้ให้โดยอัตโนมัติ (สามารถแก้ไขได้ทุกช่อง)
+                </p>
+              </div>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                aria-label="ปิดหน้าต่าง"
+                onClick={() => setShowAddVisitModal(false)}
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            <form onSubmit={handleAddSiblingDues}>
+              <div className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+                <div
+                  style={{
+                    background: 'var(--bg-muted)',
+                    border: '1px solid var(--border-subtle)',
+                    borderRadius: 'var(--radius-sm)',
+                    padding: '10px 12px',
+                    fontSize: '0.86rem',
+                    display: 'grid',
+                    gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))',
+                    gap: 8,
+                  }}
+                >
+                  <div>
+                    <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>ผู้ป่วย</div>
+                    <div style={{ fontWeight: 600 }}>{patient?.full_name || '-'}</div>
+                  </div>
+                  <div>
+                    <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>HN / VN-AN</div>
+                    <div className="mono" style={{ fontWeight: 600 }}>
+                      {due.hn} {due.vn_an ? `/ ${due.vn_an}` : ''}
+                    </div>
+                  </div>
+                  <div>
+                    <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>แพทย์ผู้สั่ง</div>
+                    <div style={{ fontWeight: 600 }}>{doctor?.name || due.doctor_id}</div>
+                  </div>
+                </div>
+
+                <div className="field">
+                  <label>
+                    เลือกยาควบคุมที่ต้องการเพิ่ม (เลือกได้มากกว่า 1 ตัว) <span className="req-star">*</span>
+                  </label>
+                  <div className="choice-grid">
+                    {DRUG_LIST.map((d) => {
+                      const alreadyInVisit =
+                        due.drug === d.name || allVisitSiblings.some((s) => s.drug === d.name);
+                      const checked = addVisitDrugs.includes(d.name);
+                      return (
+                        <label
+                          key={d.name}
+                          className={`choice-pill ${checked ? 'selected' : ''}`}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() =>
+                              setAddVisitDrugs((prev) =>
+                                prev.includes(d.name)
+                                  ? prev.filter((item) => item !== d.name)
+                                  : [...prev, d.name]
+                              )
+                            }
+                          />
+                          <span>
+                            {d.name}
+                            {alreadyInVisit && (
+                              <span
+                                style={{
+                                  fontSize: '0.74rem',
+                                  color: 'var(--text-muted)',
+                                  marginLeft: 4,
+                                }}
+                              >
+                                (มีแล้วใน Visit)
+                              </span>
+                            )}
+                          </span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="form-grid">
+                  <div className="field col-6">
+                    <label htmlFor="add-visit-order-date">วันที่สั่งยา (order_date)</label>
+                    <input
+                      id="add-visit-order-date"
+                      className="input"
+                      type="date"
+                      required
+                      value={addVisitOrderDate}
+                      onChange={(e) => {
+                        setAddVisitOrderDate(e.target.value);
+                        setAddVisitStartDate(e.target.value);
+                      }}
+                    />
+                  </div>
+                  <div className="field col-6">
+                    <label htmlFor="add-visit-start-date">วันเริ่มใช้ยา (start_date)</label>
+                    <input
+                      id="add-visit-start-date"
+                      className="input"
+                      type="date"
+                      required
+                      value={addVisitStartDate}
+                      onChange={(e) => setAddVisitStartDate(e.target.value)}
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <div className="modal-foot">
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => setShowAddVisitModal(false)}
+                >
+                  ยกเลิก
+                </button>
+                <button
+                  type="submit"
+                  className="btn btn-primary"
+                  disabled={addVisitDrugs.length === 0}
+                >
+                  <Plus size={16} />
+                  สร้างใบ DUE เพิ่ม ({addVisitDrugs.length} ใบ)
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

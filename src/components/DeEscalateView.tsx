@@ -64,7 +64,16 @@ export function DeEscalateView({
     const parent = dueMap.get(draft.due_id);
     const patient = parent ? patientMap.get(parent.hn) : undefined;
     const doctor = parent ? userMap.get(parent.doctor_id) : undefined;
-    const cultures = db.cultures.filter((c) => c.due_id === draft.due_id);
+    const visitDueIds = new Set<string>([draft.due_id]);
+    if (parent) {
+      for (const d of db.dues) {
+        if (d.fill_status === 'deleted' || d.hn !== parent.hn) continue;
+        if (parent.vn_an && d.vn_an ? d.vn_an === parent.vn_an : d.order_date === parent.order_date) {
+          visitDueIds.add(d.due_id);
+        }
+      }
+    }
+    const cultures = db.cultures.filter((c) => visitDueIds.has(c.due_id));
     const canEdit =
       draft.status !== 'not_needed' &&
       (currentUser.role === 'pharmacist' ||

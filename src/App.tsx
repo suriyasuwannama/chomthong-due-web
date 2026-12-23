@@ -412,6 +412,7 @@ export default function App() {
               db={db}
               currentUser={currentUser}
               onBack={() => navigate('due')}
+              onSelectDue={(id) => navigate('due', id)}
               onRequestMutation={setPendingMutation}
             />
           )}
