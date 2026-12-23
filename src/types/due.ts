@@ -14,6 +14,7 @@ export type ContinuationStatus =
 export type ContinuationReviewAction = '' | 'confirm_continue' | 'switch_iv' | 'switch_po' | 'stop';
 export type ContinuationTxType = '' | 'empirical' | 'specific';
 export type ContinuationApprovalStatus = '' | 'pending' | 'approved' | 'rejected' | 'not_required';
+export type ConsultStatus = 'open' | 'replied' | 'resolved';
 export type EvalStatus = 'pending' | 'evaluated';
 export type EvalResult = '' | 'เหมาะสม' | 'ไม่เหมาะสม' | 'ประเมินไม่ได้';
 export type DoseStatus = '' | 'เหมาะสม' | 'สูงไป' | 'ต่ำไป';
@@ -344,6 +345,7 @@ export interface DueRecord {
   dose_decision_note: string;
   dose_ack_by: string;
   dose_ack_at: string;
+  aki_status: boolean;
 }
 
 // Hospital antimicrobials from AMASS dictionary_for_drug_data.xlsx (Chomthong Hospital)
@@ -512,6 +514,22 @@ export interface ContinuationRecord {
   review_day: string;
 }
 
+export interface ConsultRecord {
+  _rowIndex?: number;
+  consult_id: string;
+  due_id: string;
+  hn: string;
+  pharmacist_id: string;
+  doctor_id: string;
+  message: string;
+  status: ConsultStatus;
+  doctor_reply: string;
+  replied_by: string;
+  replied_at: string;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface DatabaseSnapshot {
   users: UserRecord[];
   patients: PatientRecord[];
@@ -522,6 +540,7 @@ export interface DatabaseSnapshot {
   doseRules: DoseRuleRecord[];
   deEscalates: DeEscalateRecord[];
   continuations: ContinuationRecord[];
+  consults: ConsultRecord[];
 }
 
 export interface PendingMutation {

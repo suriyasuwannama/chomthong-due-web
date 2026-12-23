@@ -396,6 +396,7 @@ export function DueListView({
         dose_decision_note: '',
         dose_ack_by: '',
         dose_ack_at: '',
+        aki_status: Boolean(siblingSource?.aki_status),
       });
     }
 

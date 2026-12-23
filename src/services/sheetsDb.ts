@@ -1,4 +1,6 @@
 import type {
+  ConsultRecord,
+  ConsultStatus,
   ContinuationApprovalStatus,
   ContinuationRecord,
   ContinuationReviewAction,
@@ -63,6 +65,7 @@ export const SHEET_TABS = [
   'DoseRules',
   'DeEscalate',
   'Continuation',
+  'Consults',
 ] as const;
 
 export function serializePatient(p: PatientRecord): string[] {
@@ -140,6 +143,7 @@ export function serializeDue(d: DueRecord): string[] {
     d.dose_decision_note || '',
     d.dose_ack_by || '',
     d.dose_ack_at || '',
+    fromBool(Boolean(d.aki_status)),
   ];
 }
 
@@ -221,6 +225,23 @@ export function serializeContinuation(c: ContinuationRecord): string[] {
     c.approved_by || '',
     c.approved_at || '',
     c.review_day || '',
+  ];
+}
+
+export function serializeConsult(c: ConsultRecord): string[] {
+  return [
+    c.consult_id,
+    c.due_id,
+    c.hn,
+    c.pharmacist_id,
+    c.doctor_id,
+    c.message,
+    c.status,
+    c.doctor_reply,
+    c.replied_by,
+    c.replied_at,
+    c.created_at,
+    c.updated_at,
   ];
 }
 
@@ -343,6 +364,7 @@ function parseDues(rows: string[][]): DueRecord[] {
       dose_decision_note: (r[58] || '').trim(),
       dose_ack_by: (r[59] || '').trim(),
       dose_ack_at: (r[60] || '').trim(),
+      aki_status: toBool(r[61], false),
     });
     return acc;
   }, []);
@@ -481,6 +503,28 @@ function parseContinuations(rows: string[][]): ContinuationRecord[] {
   }, []);
 }
 
+function parseConsults(rows: string[][]): ConsultRecord[] {
+  return rows.slice(1).reduce<ConsultRecord[]>((acc, r, i) => {
+    if (!r[0]) return acc;
+    acc.push({
+      _rowIndex: i + 2,
+      consult_id: (r[0] || '').trim(),
+      due_id: (r[1] || '').trim(),
+      hn: (r[2] || '').trim(),
+      pharmacist_id: (r[3] || '').trim(),
+      doctor_id: (r[4] || '').trim(),
+      message: (r[5] || '').trim(),
+      status: ((r[6] || 'open').trim() as ConsultStatus),
+      doctor_reply: (r[7] || '').trim(),
+      replied_by: (r[8] || '').trim(),
+      replied_at: (r[9] || '').trim(),
+      created_at: (r[10] || '').trim(),
+      updated_at: (r[11] || '').trim(),
+    });
+    return acc;
+  }, []);
+}
+
 /**
  * Loads role-scoped database snapshot from Apps Script backend in a single request.
  */
@@ -508,6 +552,7 @@ export async function loadAllDatabaseTabs(): Promise<{
       doseRules: parseDoseRules(t.DoseRules || []),
       deEscalates: parseDeEscalates(t.DeEscalate || []),
       continuations: parseContinuations(t.Continuation || []),
+      consults: parseConsults(t.Consults || []),
     },
   };
 }

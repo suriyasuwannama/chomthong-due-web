@@ -5,6 +5,7 @@ import {
   Bell,
   CheckCircle2,
   FlaskConical,
+  MessageSquare,
   Plus,
   Save,
   Send,
@@ -26,6 +27,7 @@ import {
   WARD_LIST,
 } from '../types/due';
 import type {
+  ConsultRecord,
   CultureRecord,
   DatabaseSnapshot,
   DeEscalateRecord,
@@ -44,6 +46,7 @@ import type {
 import {
   appendSheetRows,
   batchUpdateRanges,
+  serializeConsult,
   serializeContinuation,
   serializeCulture,
   serializeDeEscalate,
@@ -52,6 +55,7 @@ import {
 } from '../services/sheetsDb';
 import {
   addDays,
+  computeCrCl,
   computeDailyDoseMg,
   computeDaysOfUse,
   defaultEvalDoseFromStatus,
@@ -150,6 +154,7 @@ function buildInitialDueForm(due: DueRecord, source: DueRecord | null): DueRecor
     scr_mg_dl: due.scr_mg_dl || source.scr_mg_dl,
     crcl_ml_min: due.crcl_ml_min || source.crcl_ml_min,
     dialysis: due.dialysis && due.dialysis !== 'none' ? due.dialysis : source.dialysis,
+    aki_status: due.aki_status || source.aki_status,
     diagnosis: due.diagnosis || source.diagnosis,
     specimen_status: due.specimen_status || source.specimen_status,
     infection_site:
@@ -377,6 +382,152 @@ export function DueDetailForm({
 
   const isPharmacist = currentUser.role === 'pharmacist';
 
+  // Automatic CrCl calculation (Cockcroft-Gault with IBW/AdjBW or Bedside Schwartz for ped)
+  const autoCrCl = useMemo(
+    () =>
+      computeCrCl({
+        ageStr: form.age_year,
+        sex: patient?.sex || '',
+        weightStr: form.weight_kg,
+        heightStr: form.height_cm,
+        scrStr: form.scr_mg_dl,
+      }),
+    [form.age_year, patient?.sex, form.weight_kg, form.height_cm, form.scr_mg_dl]
+  );
+
+  const handleRenalInputChange = (
+    patch: Partial<Pick<DueRecord, 'age_year' | 'weight_kg' | 'height_cm' | 'scr_mg_dl'>>
+  ) => {
+    setForm((prev) => {
+      const next: DueRecord = { ...prev, ...patch };
+      const calc = computeCrCl({
+        ageStr: next.age_year,
+        sex: patient?.sex || '',
+        weightStr: next.weight_kg,
+        heightStr: next.height_cm,
+        scrStr: next.scr_mg_dl,
+      });
+      if (calc) {
+        next.crcl_ml_min = String(calc.crcl);
+      }
+      return next;
+    });
+  };
+
+  // Pharmacist Note / Consult 2-way state
+  const activePharmacists = useMemo(
+    () => db.users.filter((u) => u.active && u.role === 'pharmacist'),
+    [db.users]
+  );
+  const activeDoctorsAndApprovers = useMemo(
+    () => db.users.filter((u) => u.active && (u.role === 'doctor' || u.role === 'approver')),
+    [db.users]
+  );
+  const dueConsults = useMemo(
+    () =>
+      db.consults
+        .filter((c) => c.due_id === due.due_id)
+        .sort((a, b) => (b.created_at || '').localeCompare(a.created_at || '')),
+    [db.consults, due.due_id]
+  );
+  const [consultPharmacistId, setConsultPharmacistId] = useState(
+    currentUser.role === 'pharmacist' ? currentUser.user_id : activePharmacists[0]?.user_id || ''
+  );
+  const [consultDoctorId, setConsultDoctorId] = useState(due.doctor_id);
+  const [consultMessage, setConsultMessage] = useState('');
+  const [consultError, setConsultError] = useState('');
+  const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
+
+  const handleCreateConsult = (e: React.FormEvent) => {
+    e.preventDefault();
+    setConsultError('');
+    if (!consultPharmacistId || !consultDoctorId || !consultMessage.trim()) {
+      setConsultError('กรุณาเลือกเภสัชกร แพทย์ผู้รับ และกรอกข้อความสอบถาม/ข้อเสนอแนะ');
+      return;
+    }
+    const now = nowBkkIso();
+    const consultId = generateNextId(
+      'CNS',
+      db.consults.map((c) => c.consult_id)
+    );
+    const newConsult: ConsultRecord = {
+      consult_id: consultId,
+      due_id: due.due_id,
+      hn: due.hn,
+      pharmacist_id: consultPharmacistId,
+      doctor_id: consultDoctorId,
+      message: consultMessage.trim(),
+      status: 'open',
+      doctor_reply: '',
+      replied_by: '',
+      replied_at: '',
+      created_at: now,
+      updated_at: now,
+    };
+    const pharmName = db.users.find((u) => u.user_id === consultPharmacistId)?.name || consultPharmacistId;
+    const docName = db.users.find((u) => u.user_id === consultDoctorId)?.name || consultDoctorId;
+
+    onRequestMutation({
+      title: 'ยืนยันส่ง Pharmacist Note / Consult ถึงแพทย์',
+      actionDescription: `ส่ง Consult (${consultId}) จาก ${pharmName} ถึง ${docName} สำหรับใบ DUE ${due.due_id} (${due.drug})`,
+      targetSheet: 'Consults',
+      affectedCount: 1,
+      detailLines: [`ข้อความ: ${consultMessage.trim()}`],
+      execute: async () => {
+        await appendSheetRows('Consults', [serializeConsult(newConsult)]);
+        setConsultMessage('');
+        setConsultError('');
+      },
+    });
+  };
+
+  const handleReplyConsult = (c: ConsultRecord) => {
+    const replyText = (replyDrafts[c.consult_id] ?? c.doctor_reply).trim();
+    if (!replyText) return;
+    const now = nowBkkIso();
+    const updated: ConsultRecord = {
+      ...c,
+      status: 'replied',
+      doctor_reply: replyText,
+      replied_by: currentUser.user_id,
+      replied_at: now,
+      updated_at: now,
+    };
+    onRequestMutation({
+      title: 'ยืนยันส่งคำตอบกลับ Consult เภสัชกร',
+      actionDescription: `ตอบกลับ Consult ${c.consult_id} (DUE ${due.due_id} — ${due.drug}) โดย ${currentUser.name}`,
+      targetSheet: `Consults (${c.consult_id})`,
+      affectedCount: 1,
+      detailLines: [`คำตอบแพทย์: ${replyText}`],
+      execute: async () => {
+        await updateSheetRow('Consults', c.consult_id, serializeConsult(updated));
+        setReplyDrafts((prev) => {
+          const copy = { ...prev };
+          delete copy[c.consult_id];
+          return copy;
+        });
+      },
+    });
+  };
+
+  const handleResolveConsult = (c: ConsultRecord) => {
+    const now = nowBkkIso();
+    const updated: ConsultRecord = {
+      ...c,
+      status: 'resolved',
+      updated_at: now,
+    };
+    onRequestMutation({
+      title: 'ยืนยันรับทราบและปิด Consult',
+      actionDescription: `เปลี่ยนสถานะ Consult ${c.consult_id} เป็น "ปิดเคสแล้ว (resolved)"`,
+      targetSheet: `Consults (${c.consult_id})`,
+      affectedCount: 1,
+      execute: async () => {
+        await updateSheetRow('Consults', c.consult_id, serializeConsult(updated));
+      },
+    });
+  };
+
   const toggleSite = (site: string) => {
     setForm((prev) => ({
       ...prev,
@@ -384,6 +535,40 @@ export function DueDetailForm({
         ? prev.infection_site.filter((s) => s !== site)
         : [...prev.infection_site, site],
     }));
+  };
+
+  const toggleLrtiParent = () => {
+    setForm((prev) => {
+      const hasLrti =
+        prev.infection_site.includes('LRTI') ||
+        prev.infection_site.includes('Nosocomial') ||
+        prev.infection_site.includes('CAP');
+      if (hasLrti) {
+        return {
+          ...prev,
+          infection_site: prev.infection_site.filter(
+            (s) => s !== 'LRTI' && s !== 'Nosocomial' && s !== 'CAP'
+          ),
+        };
+      }
+      return {
+        ...prev,
+        infection_site: [...prev.infection_site, 'LRTI'],
+      };
+    });
+  };
+
+  const toggleLrtiSubSite = (sub: 'Nosocomial' | 'CAP') => {
+    setForm((prev) => {
+      const next = new Set(prev.infection_site);
+      if (next.has(sub)) {
+        next.delete(sub);
+      } else {
+        next.add(sub);
+        next.add('LRTI');
+      }
+      return { ...prev, infection_site: Array.from(next) };
+    });
   };
 
   const toggleStandaloneIndication = (optionId: string) => {
@@ -510,7 +695,9 @@ export function DueDetailForm({
       const missing: string[] = [];
       if (!form.age_year.trim()) missing.push('อายุ (ปี)');
       if (!form.weight_kg.trim()) missing.push('น้ำหนัก (kg)');
-      if (!form.crcl_ml_min.trim()) missing.push('CrCl (ml/min)');
+      if (!form.crcl_ml_min.trim() && !(form.aki_status && form.dialysis === 'none')) {
+        missing.push('CrCl (ml/min)');
+      }
       if (!form.dialysis) missing.push('การฟอกไต');
       if (form.infection_site.length === 0) missing.push('ตำแหน่งติดเชื้อ');
       if (!form.indication_type) missing.push('ประเภทข้อบ่งใช้');
@@ -908,6 +1095,7 @@ export function DueDetailForm({
         dose_decision_note: '',
         dose_ack_by: '',
         dose_ack_at: '',
+        aki_status: form.aki_status,
       });
     }
 
@@ -1035,6 +1223,12 @@ export function DueDetailForm({
   const late = isFilledLate(due.due_date, due.filled_at, due.fill_status);
   const startDateDirty =
     Boolean(form.start_date) && form.start_date !== (due.start_date || due.order_date);
+
+  const emptyCls = (filled: boolean) => (canFillDoctorSection && !filled ? ' input-empty' : '');
+  const emptyBoxCls = (filled: boolean) =>
+    canFillDoctorSection && !filled ? ' choice-box-empty' : '';
+  const emptyTag = (filled: boolean) =>
+    canFillDoctorSection && !filled ? <span className="empty-tag">ยังไม่กรอก</span> : null;
 
   return (
     <div>
@@ -1339,16 +1533,17 @@ export function DueDetailForm({
             <div className="field col-3">
               <label htmlFor="due-age">
                 อายุ (ปี) <span className="req-star">*</span>
+                {emptyTag(Boolean(form.age_year.trim()))}
               </label>
               <input
                 id="due-age"
-                className="input"
+                className={`input${emptyCls(Boolean(form.age_year.trim()))}`}
                 type="number"
                 step="any"
                 min="0"
                 disabled={!canFillDoctorSection}
                 value={form.age_year}
-                onChange={(e) => setForm({ ...form, age_year: e.target.value })}
+                onChange={(e) => handleRenalInputChange({ age_year: e.target.value })}
               />
               <span className="field-hint">
                 {form.age_year !== '' && Number(form.age_year) < 18
@@ -1360,38 +1555,46 @@ export function DueDetailForm({
             <div className="field col-3">
               <label htmlFor="due-weight">
                 น้ำหนัก (kg) <span className="req-star">*</span>
+                {emptyTag(Boolean(form.weight_kg.trim()))}
               </label>
               <input
                 id="due-weight"
-                className="input"
+                className={`input${emptyCls(Boolean(form.weight_kg.trim()))}`}
                 type="number"
                 step="0.1"
                 min="0"
                 disabled={!canFillDoctorSection}
                 value={form.weight_kg}
-                onChange={(e) => setForm({ ...form, weight_kg: e.target.value })}
+                onChange={(e) => handleRenalInputChange({ weight_kg: e.target.value })}
               />
             </div>
 
             <div className="field col-3">
-              <label htmlFor="due-height">ส่วนสูง (cm)</label>
+              <label htmlFor="due-height">
+                ส่วนสูง (cm)
+                {emptyTag(Boolean(form.height_cm.trim()))}
+              </label>
               <input
                 id="due-height"
-                className="input"
+                className={`input${emptyCls(Boolean(form.height_cm.trim()))}`}
                 type="number"
                 step="0.1"
                 disabled={!canFillDoctorSection}
                 value={form.height_cm}
-                onChange={(e) => setForm({ ...form, height_cm: e.target.value })}
+                onChange={(e) => handleRenalInputChange({ height_cm: e.target.value })}
               />
+              <span className="field-hint">กรอกเพื่อปรับ IBW / AdjBW อัตโนมัติ</span>
             </div>
 
             <div className="field col-3">
-              <label htmlFor="due-ward">หอผู้ป่วย / เตียง</label>
+              <label htmlFor="due-ward">
+                หอผู้ป่วย / เตียง
+                {emptyTag(Boolean(form.ward.trim() && form.bed.trim()))}
+              </label>
               <div style={{ display: 'flex', gap: 6 }}>
                 <select
                   id="due-ward"
-                  className="select"
+                  className={`select${emptyCls(Boolean(form.ward.trim()))}`}
                   disabled={!canFillDoctorSection}
                   value={form.ward}
                   onChange={(e) => setForm({ ...form, ward: e.target.value })}
@@ -1408,7 +1611,7 @@ export function DueDetailForm({
                 </select>
                 <input
                   id="due-bed"
-                  className="input"
+                  className={`input${emptyCls(Boolean(form.bed.trim()))}`}
                   style={{ width: 76, flexShrink: 0 }}
                   placeholder="เตียง"
                   disabled={!canFillDoctorSection}
@@ -1419,25 +1622,29 @@ export function DueDetailForm({
             </div>
 
             <div className="field col-3">
-              <label htmlFor="due-scr">SCr (mg/dL)</label>
+              <label htmlFor="due-scr">
+                SCr (mg/dL)
+                {emptyTag(Boolean(form.scr_mg_dl.trim()))}
+              </label>
               <input
                 id="due-scr"
-                className="input"
+                className={`input${emptyCls(Boolean(form.scr_mg_dl.trim()))}`}
                 type="number"
                 step="0.01"
                 disabled={!canFillDoctorSection}
                 value={form.scr_mg_dl}
-                onChange={(e) => setForm({ ...form, scr_mg_dl: e.target.value })}
+                onChange={(e) => handleRenalInputChange({ scr_mg_dl: e.target.value })}
               />
             </div>
 
             <div className="field col-3">
               <label htmlFor="due-crcl">
-                CrCl (ml/min) <span className="req-star">*</span>
+                CrCl (ml/min) {!form.aki_status && <span className="req-star">*</span>}
+                {emptyTag(Boolean(form.crcl_ml_min.trim()))}
               </label>
               <input
                 id="due-crcl"
-                className="input"
+                className={`input${emptyCls(Boolean(form.crcl_ml_min.trim()))}`}
                 type="number"
                 step="0.1"
                 min="0"
@@ -1445,7 +1652,38 @@ export function DueDetailForm({
                 value={form.crcl_ml_min}
                 onChange={(e) => setForm({ ...form, crcl_ml_min: e.target.value })}
               />
-              <span className="field-hint">กรอกค่า CrCl เองทั้งเด็กและผู้ใหญ่</span>
+              {autoCrCl ? (
+                <span className="field-hint" style={{ color: 'var(--brand-primary)' }}>
+                  {autoCrCl.summary}
+                  {form.crcl_ml_min !== String(autoCrCl.crcl) && canFillDoctorSection && (
+                    <>
+                      {' '}
+                      <button
+                        type="button"
+                        style={{
+                          border: 'none',
+                          background: 'none',
+                          color: 'var(--brand-primary)',
+                          textDecoration: 'underline',
+                          cursor: 'pointer',
+                          padding: 0,
+                          fontSize: 'inherit',
+                          fontWeight: 600,
+                        }}
+                        onClick={() =>
+                          setForm((prev) => ({ ...prev, crcl_ml_min: String(autoCrCl.crcl) }))
+                        }
+                      >
+                        ใช้ค่าสูตร ({autoCrCl.crcl})
+                      </button>
+                    </>
+                  )}
+                </span>
+              ) : (
+                <span className="field-hint">
+                  คำนวณอัตโนมัติเมื่อกรอก อายุ น้ำหนัก SCr (แก้ไขทับเองได้)
+                </span>
+              )}
             </div>
 
             <div className="field col-3">
@@ -1470,10 +1708,13 @@ export function DueDetailForm({
             </div>
 
             <div className="field col-3">
-              <label htmlFor="due-specimen-status">การเก็บสิ่งส่งตรวจเพาะเชื้อ</label>
+              <label htmlFor="due-specimen-status">
+                การเก็บสิ่งส่งตรวจเพาะเชื้อ
+                {emptyTag(Boolean(form.specimen_status.trim()))}
+              </label>
               <select
                 id="due-specimen-status"
-                className="select"
+                className={`select${emptyCls(Boolean(form.specimen_status.trim()))}`}
                 disabled={!canFillDoctorSection}
                 value={form.specimen_status}
                 onChange={(e) => setForm({ ...form, specimen_status: e.target.value })}
@@ -1487,11 +1728,45 @@ export function DueDetailForm({
               </select>
             </div>
 
+            {/* AKI Status Card */}
+            <div className="col-12">
+              <label
+                className={`choice-row ${form.aki_status ? 'selected' : ''}`}
+                style={{
+                  borderColor: form.aki_status && form.dialysis === 'none' ? 'var(--warning-border)' : undefined,
+                  background: form.aki_status && form.dialysis === 'none' ? 'var(--warning-bg)' : undefined,
+                }}
+              >
+                <input
+                  id="due-aki-status"
+                  type="checkbox"
+                  disabled={!canFillDoctorSection}
+                  checked={Boolean(form.aki_status)}
+                  onChange={(e) => setForm({ ...form, aki_status: e.target.checked })}
+                />
+                <div>
+                  <div style={{ fontWeight: 700, fontSize: '0.9rem' }}>
+                    ผู้ป่วยมีภาวะ AKI (Acute Kidney Injury)
+                  </div>
+                  <div style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', marginTop: 2 }}>
+                    {form.dialysis !== 'none'
+                      ? `ผู้ป่วยกำลังฟอกไต (${form.dialysis}) — ระบบจะใช้เกณฑ์ขนาดยาตามการฟอกไตโดยไม่คำนึงถึง AKI`
+                      : form.aki_status
+                      ? 'โหมด AKI เปิดอยู่ — ระบบจะประเมินโดยใช้ขนาดยาต่ำที่สุดที่แนะนำ (ไม่คำนึงถึงค่า CrCl)'
+                      : 'ติ๊กเลือกหากผู้ป่วยมีภาวะไตวายเฉียบพลัน (กรณีไม่ได้ฟอกไต ระบบจะใช้เกณฑ์ขนาดยาต่ำที่สุดที่แนะนำ)'}
+                  </div>
+                </div>
+              </label>
+            </div>
+
             <div className="field col-6">
-              <label htmlFor="due-allergy">ประวัติการแพ้ยา</label>
+              <label htmlFor="due-allergy">
+                ประวัติการแพ้ยา
+                {emptyTag(Boolean(form.allergy.trim()))}
+              </label>
               <input
                 id="due-allergy"
-                className="input"
+                className={`input${emptyCls(Boolean(form.allergy.trim()))}`}
                 placeholder="เช่น ปฏิเสธแพ้ยา หรือระบุชื่อยาและอาการ"
                 disabled={!canFillDoctorSection}
                 value={form.allergy}
@@ -1500,10 +1775,13 @@ export function DueDetailForm({
             </div>
 
             <div className="field col-6">
-              <label htmlFor="due-comorb">โรคประจำตัว (Comorbidity)</label>
+              <label htmlFor="due-comorb">
+                โรคประจำตัว (Comorbidity)
+                {emptyTag(Boolean(form.comorbidity.trim()))}
+              </label>
               <input
                 id="due-comorb"
-                className="input"
+                className={`input${emptyCls(Boolean(form.comorbidity.trim()))}`}
                 placeholder="เช่น DM, HT, CKD, Cirrhosis"
                 disabled={!canFillDoctorSection}
                 value={form.comorbidity}
@@ -1512,10 +1790,13 @@ export function DueDetailForm({
             </div>
 
             <div className="field col-12">
-              <label htmlFor="due-dx">การวินิจฉัยที่เลือกใช้ยานี้ (Diagnosis)</label>
+              <label htmlFor="due-dx">
+                การวินิจฉัยที่เลือกใช้ยานี้ (Diagnosis)
+                {emptyTag(Boolean(form.diagnosis.trim()))}
+              </label>
               <input
                 id="due-dx"
-                className="input"
+                className={`input${emptyCls(Boolean(form.diagnosis.trim()))}`}
                 placeholder="ระบุการวินิจฉัยโรค"
                 disabled={!canFillDoctorSection}
                 value={form.diagnosis}
@@ -1523,36 +1804,103 @@ export function DueDetailForm({
               />
             </div>
 
+            {/* Hierarchical Infection Sites: Lower respiratory tract infection -> Nosocomial infection, CAP */}
             <div className="field col-12">
               <label>
-                ตำแหน่งติดเชื้อ (เลือกได้หลายข้อ) <span className="req-star">*</span>
+                ตำแหน่งการติดเชื้อ (เลือกได้หลายข้อ) <span className="req-star">*</span>
+                {emptyTag(form.infection_site.length > 0)}
               </label>
-              <div className="choice-grid">
-                {availableSites.map((site) => {
-                  const selected = form.infection_site.includes(site);
+              <div
+                className={emptyBoxCls(form.infection_site.length > 0)}
+                style={{ display: 'flex', flexDirection: 'column', gap: 10 }}
+              >
+                {(() => {
+                  const nosoChecked = form.infection_site.includes('Nosocomial');
+                  const capChecked = form.infection_site.includes('CAP');
+                  const lrtiChecked = form.infection_site.includes('LRTI') || nosoChecked || capChecked;
+                  const otherSites: Array<{ value: string; label: string }> = [
+                    { value: 'Intra-abdominal', label: 'Intra-abdominal infection' },
+                    { value: 'UTI', label: 'UTI' },
+                    { value: 'Skin/soft tissue', label: 'Skin and skin structure infection' },
+                    { value: 'Septicemia', label: 'Bacterial septicemia' },
+                    { value: 'Gynecological', label: 'Gynecological infection' },
+                    { value: 'Bone/joint', label: 'Bone and joint infection' },
+                    { value: 'CNS', label: 'CNS infection' },
+                    { value: 'อื่นๆ', label: 'อื่นๆ (ระบุ)' },
+                  ].filter((s) => availableSites.includes(s.value as (typeof INFECTION_SITES)[number]));
+
                   return (
-                    <label
-                      key={site}
-                      className={`choice-pill ${selected ? 'selected' : ''}`}
-                    >
-                      <input
-                        type="checkbox"
-                        disabled={!canFillDoctorSection}
-                        checked={selected}
-                        onChange={() => toggleSite(site)}
-                      />
-                      <span>{site}</span>
-                    </label>
+                    <>
+                      <div className={`indication-group ${lrtiChecked ? 'selected' : ''}`}>
+                        <label className="indication-parent-row">
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                            <input
+                              type="checkbox"
+                              disabled={!canFillDoctorSection}
+                              checked={lrtiChecked}
+                              onChange={toggleLrtiParent}
+                            />
+                            <span style={{ fontWeight: 600 }}>Lower respiratory tract infection (LRTI)</span>
+                          </div>
+                          {(nosoChecked || capChecked) && (
+                            <span className="badge badge-info">
+                              เลือกหัวข้อย่อย {(nosoChecked ? 1 : 0) + (capChecked ? 1 : 0)} ข้อ
+                            </span>
+                          )}
+                        </label>
+                        <div className="indication-sub-list" style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
+                          <label className={`choice-pill ${nosoChecked ? 'selected' : ''}`}>
+                            <input
+                              type="checkbox"
+                              disabled={!canFillDoctorSection}
+                              checked={nosoChecked}
+                              onChange={() => toggleLrtiSubSite('Nosocomial')}
+                            />
+                            <span>Nosocomial infection</span>
+                          </label>
+                          <label className={`choice-pill ${capChecked ? 'selected' : ''}`}>
+                            <input
+                              type="checkbox"
+                              disabled={!canFillDoctorSection}
+                              checked={capChecked}
+                              onChange={() => toggleLrtiSubSite('CAP')}
+                            />
+                            <span>CAP</span>
+                          </label>
+                        </div>
+                      </div>
+
+                      <div className="choice-grid">
+                        {otherSites.map((site) => {
+                          const selected = form.infection_site.includes(site.value);
+                          return (
+                            <label
+                              key={site.value}
+                              className={`choice-pill ${selected ? 'selected' : ''}`}
+                            >
+                              <input
+                                type="checkbox"
+                                disabled={!canFillDoctorSection}
+                                checked={selected}
+                                onChange={() => toggleSite(site.value)}
+                              />
+                              <span>{site.label}</span>
+                            </label>
+                          );
+                        })}
+                      </div>
+                    </>
                   );
-                })}
+                })()}
               </div>
             </div>
 
             <div className="field col-12">
               <label>
                 ประเภทข้อบ่งใช้ ({form.drug}) <span className="req-star">*</span>
+                {emptyTag(Boolean(form.indication_type))}
               </label>
-              <div className="choice-grid">
+              <div className={`choice-grid${emptyBoxCls(Boolean(form.indication_type))}`}>
                 {drugDef.allowedTypes.map((itype) => {
                   const selected = form.indication_type === itype;
                   return (
@@ -1585,8 +1933,9 @@ export function DueDetailForm({
                 <label>
                   ข้อบ่งใช้ตามแบบฟอร์ม {form.drug} ({INDICATION_TYPE_LABELS[form.indication_type]})
                   <span className="req-star">*</span>
+                  {emptyTag(form.indications.length > 0)}
                 </label>
-                <div className="choice-list">
+                <div className={`choice-list${emptyBoxCls(form.indications.length > 0)}`}>
                   {indicationGroups.map(({ parent, children }) => {
                     if (children.length === 0) {
                       const selected = form.indications.includes(parent.option_id);
@@ -1856,11 +2205,12 @@ export function DueDetailForm({
               <label htmlFor="due-dose-val">
                 ขนาดยาต่อครั้ง{initialDosePresent && (form.dose_decision === 'adjusted' || doseModifiedFromInitial) ? ' (ขนาดใหม่)' : ''}{' '}
                 <span className="req-star">*</span>
+                {emptyTag(Boolean(form.dose_value.trim()))}
               </label>
               <div style={{ display: 'flex', gap: 6 }}>
                 <input
                   id="due-dose-val"
-                  className="input"
+                  className={`input${emptyCls(Boolean(form.dose_value.trim()))}`}
                   type="number"
                   step="any"
                   min="0"
@@ -1904,10 +2254,11 @@ export function DueDetailForm({
             <div className="field col-3">
               <label htmlFor="due-interval">
                 ความถี่ (Interval) <span className="req-star">*</span>
+                {emptyTag(Boolean(form.interval))}
               </label>
               <select
                 id="due-interval"
-                className="select"
+                className={`select${emptyCls(Boolean(form.interval))}`}
                 disabled={!canFillDoctorSection}
                 value={form.interval}
                 onChange={(e) => handleDoseFieldChange({ interval: e.target.value })}
@@ -1922,10 +2273,13 @@ export function DueDetailForm({
             </div>
 
             <div className="field col-3">
-              <label htmlFor="due-loading">Loading dose (ไม่นับในโดส/วัน)</label>
+              <label htmlFor="due-loading">
+                Loading dose (ไม่นับในโดส/วัน)
+                {emptyTag(Boolean(form.loading_dose.trim()))}
+              </label>
               <input
                 id="due-loading"
-                className="input"
+                className={`input${emptyCls(Boolean(form.loading_dose.trim()))}`}
                 type="text"
                 placeholder="เช่น 300 mg, 1 g"
                 disabled={!canFillDoctorSection}
@@ -1938,8 +2292,13 @@ export function DueDetailForm({
             <div className="col-12">
               <div className="dose-summary-box">
                 <div>
-                  <div style={{ fontSize: '0.82rem', color: 'var(--text-muted)' }}>
-                    ระบบคำนวณขนาดยาอัตโนมัติ (หมวดหมู่: <strong className="mono">{doseEval.doseCategory}</strong>)
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', fontSize: '0.82rem', color: 'var(--text-muted)' }}>
+                    <span>
+                      ระบบคำนวณขนาดยาอัตโนมัติ (หมวดหมู่: <strong className="mono">{doseEval.doseCategory}</strong>)
+                    </span>
+                    {doseEval.usedAkiLowestRule && (
+                      <span className="badge badge-warning">โหมด AKI (เกณฑ์ต่ำสุด)</span>
+                    )}
                   </div>
                   <div style={{ fontSize: '1.05rem', fontWeight: 700, marginTop: 2 }}>
                     {doseEval.dailyDoseMg !== null
@@ -2646,6 +3005,255 @@ export function DueDetailForm({
                 บันทึกผลประเมิน / วันหยุดยา
               </button>
             </div>
+          )}
+        </div>
+      </div>
+
+      {/* Section 4: Pharmacist Note / Consult (2-Way Pharmacist <-> Doctor) */}
+      <div className="section-block">
+        <div className="section-head">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <MessageSquare size={18} color="#0f4c5c" />
+            <h2>ส่วนที่ 4: Pharmacist Note / Consult แพทย์ (สื่อสาร 2 ทาง)</h2>
+          </div>
+          <span className="badge badge-neutral">{dueConsults.length} รายการ</span>
+        </div>
+        <div className="section-body">
+          {dueConsults.length === 0 ? (
+            <p style={{ color: 'var(--text-muted)', fontSize: '0.9rem', marginBottom: isPharmacist ? 14 : 0 }}>
+              ยังไม่มีรายการ Consult หรือข้อความสอบถามจากเภสัชกรสำหรับใบ DUE นี้
+            </p>
+          ) : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 12, marginBottom: isPharmacist ? 18 : 0 }}>
+              {dueConsults.map((c) => {
+                const pharmName = db.users.find((u) => u.user_id === c.pharmacist_id)?.name || c.pharmacist_id;
+                const targetDocName = db.users.find((u) => u.user_id === c.doctor_id)?.name || c.doctor_id;
+                const repliedByName = c.replied_by
+                  ? db.users.find((u) => u.user_id === c.replied_by)?.name || c.replied_by
+                  : '';
+                const canReplyThis =
+                  c.status !== 'resolved' &&
+                  (currentUser.user_id === c.doctor_id ||
+                    due.doctor_id === currentUser.user_id ||
+                    currentUser.role === 'nurse' ||
+                    isPharmacist);
+                const replyVal = replyDrafts[c.consult_id] ?? c.doctor_reply;
+
+                return (
+                  <div
+                    key={c.consult_id}
+                    style={{
+                      border:
+                        c.status === 'open'
+                          ? '1px solid var(--warning-border)'
+                          : c.status === 'replied'
+                          ? '1px solid var(--info-border)'
+                          : '1px solid var(--border-subtle)',
+                      background:
+                        c.status === 'open'
+                          ? 'var(--warning-bg)'
+                          : c.status === 'replied'
+                          ? 'var(--info-bg)'
+                          : 'var(--bg-muted)',
+                      borderRadius: 'var(--radius-md)',
+                      padding: '12px 14px',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 8,
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        flexWrap: 'wrap',
+                        gap: 8,
+                        fontSize: '0.82rem',
+                      }}
+                    >
+                      <div>
+                        <span className="mono" style={{ fontWeight: 700, color: 'var(--brand-primary)' }}>
+                          {c.consult_id}
+                        </span>{' '}
+                        • จาก <strong>{pharmName}</strong> ถึง <strong>{targetDocName}</strong> ({formatThaiDate(c.created_at)})
+                      </div>
+                      <div>
+                        {c.status === 'open' && <span className="badge badge-warning">รอแพทย์ตอบกลับ</span>}
+                        {c.status === 'replied' && <span className="badge badge-info">แพทย์ตอบกลับแล้ว</span>}
+                        {c.status === 'resolved' && <span className="badge badge-success">รับทราบ/ปิดเคสแล้ว</span>}
+                      </div>
+                    </div>
+
+                    <div
+                      style={{
+                        background: 'var(--bg-surface)',
+                        border: '1px solid var(--border-subtle)',
+                        borderRadius: 'var(--radius-sm)',
+                        padding: '9px 12px',
+                        fontSize: '0.9rem',
+                        whiteSpace: 'pre-wrap',
+                      }}
+                    >
+                      <div style={{ fontSize: '0.76rem', color: 'var(--text-muted)', marginBottom: 3 }}>
+                        ข้อความจากเภสัชกร:
+                      </div>
+                      {c.message}
+                    </div>
+
+                    {c.doctor_reply && (
+                      <div
+                        style={{
+                          background: '#f0fdf4',
+                          border: '1px solid var(--success-border)',
+                          borderRadius: 'var(--radius-sm)',
+                          padding: '9px 12px',
+                          fontSize: '0.9rem',
+                          whiteSpace: 'pre-wrap',
+                        }}
+                      >
+                        <div style={{ fontSize: '0.76rem', color: 'var(--success-text)', fontWeight: 600, marginBottom: 3 }}>
+                          คำตอบจากแพทย์ ({repliedByName || targetDocName} • {formatThaiDate(c.replied_at)}):
+                        </div>
+                        {c.doctor_reply}
+                      </div>
+                    )}
+
+                    {/* Doctor Reply Mode */}
+                    {canReplyThis && (c.status === 'open' || currentUser.user_id === c.doctor_id) && (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 2 }}>
+                        <textarea
+                          className="textarea"
+                          style={{ minHeight: 62 }}
+                          placeholder="พิมพ์คำตอบกลับ / แผนการรักษาถึงเภสัชกร..."
+                          value={replyVal}
+                          onChange={(e) =>
+                            setReplyDrafts((prev) => ({
+                              ...prev,
+                              [c.consult_id]: e.target.value,
+                            }))
+                          }
+                        />
+                        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, flexWrap: 'wrap' }}>
+                          <button
+                            type="button"
+                            className="btn btn-primary btn-sm"
+                            disabled={!replyVal.trim()}
+                            onClick={() => handleReplyConsult(c)}
+                          >
+                            <Send size={14} />
+                            {c.doctor_reply ? 'แก้ไขคำตอบกลับ' : 'ส่งคำตอบกลับให้เภสัชกร'}
+                          </button>
+                          {isPharmacist && c.status === 'replied' && (
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              onClick={() => handleResolveConsult(c)}
+                            >
+                              <CheckCircle2 size={14} />
+                              รับทราบ / ปิด Consult
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    )}
+
+                    {isPharmacist && c.status === 'replied' && !(currentUser.user_id === c.doctor_id) && (
+                      <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          onClick={() => handleResolveConsult(c)}
+                        >
+                          <CheckCircle2 size={14} />
+                          รับทราบ / ปิด Consult
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {/* Pharmacist Composer to send new Consult */}
+          {isPharmacist && (
+            <form
+              onSubmit={handleCreateConsult}
+              style={{
+                borderTop: dueConsults.length > 0 ? '1px solid var(--border-subtle)' : undefined,
+                paddingTop: dueConsults.length > 0 ? 16 : 0,
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 12,
+              }}
+            >
+              <h3 style={{ fontSize: '0.94rem' }}>ส่ง Pharmacist Note / Consult ไปยังแพทย์</h3>
+
+              {consultError && (
+                <div className="alert alert-danger" role="alert" style={{ marginBottom: 0 }}>
+                  <AlertCircle size={17} />
+                  <span>{consultError}</span>
+                </div>
+              )}
+
+              <div className="form-grid">
+                <div className="field col-6">
+                  <label htmlFor="consult-pharmacist">เภสัชกรผู้สอบถาม</label>
+                  <select
+                    id="consult-pharmacist"
+                    className="select"
+                    value={consultPharmacistId}
+                    onChange={(e) => setConsultPharmacistId(e.target.value)}
+                  >
+                    {activePharmacists.map((p) => (
+                      <option key={p.user_id} value={p.user_id}>
+                        {p.name} ({p.user_id})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="field col-6">
+                  <label htmlFor="consult-doctor">ส่งถึงแพทย์</label>
+                  <select
+                    id="consult-doctor"
+                    className="select"
+                    value={consultDoctorId}
+                    onChange={(e) => setConsultDoctorId(e.target.value)}
+                  >
+                    {activeDoctorsAndApprovers.map((doc) => (
+                      <option key={doc.user_id} value={doc.user_id}>
+                        {doc.name} ({doc.user_id})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="field col-12">
+                  <label htmlFor="consult-message">ข้อความสอบถาม / ข้อเสนอแนะถึงแพทย์</label>
+                  <textarea
+                    id="consult-message"
+                    className="textarea"
+                    placeholder="เช่น ผู้ป่วยมีภาวะ AKI ค่า SCr สูงขึ้น แนะนำปรับขนาดยา Meropenem เป็น 500 mg q12h หรือไม่..."
+                    value={consultMessage}
+                    onChange={(e) => setConsultMessage(e.target.value)}
+                  />
+                </div>
+              </div>
+
+              <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                <button
+                  id="btn-send-consult"
+                  type="submit"
+                  className="btn btn-primary btn-sm"
+                  disabled={!consultMessage.trim()}
+                >
+                  <Send size={15} />
+                  ส่ง Consult ถึงแพทย์
+                </button>
+              </div>
+            </form>
           )}
         </div>
       </div>

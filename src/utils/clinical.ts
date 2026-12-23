@@ -205,12 +205,110 @@ export function inferDoseCategory(
   }
 }
 
+export interface CrClCalcResult {
+  crcl: number;
+  formula: 'Cockcroft-Gault' | 'Bedside Schwartz';
+  weightBasis?: 'ABW' | 'IBW' | 'AdjBW';
+  weightUsedKg?: number;
+  ibwKg?: number;
+  summary: string;
+}
+
+/**
+ * Calculates CrCl automatically:
+ * - Adults (>= 18 y): Cockcroft-Gault using Devine IBW / AdjBW when height >= 152.4 cm & sex known:
+ *     - ABW <= IBW -> ABW
+ *     - IBW < ABW <= 1.2 * IBW -> IBW
+ *     - ABW > 1.2 * IBW -> AdjBW = IBW + 0.4 * (ABW - IBW)
+ * - Pediatrics (< 18 y): Bedside Schwartz (0.413 * height_cm / SCr)
+ */
+export function computeCrCl(params: {
+  ageStr: string;
+  sex: string;
+  weightStr: string;
+  heightStr: string;
+  scrStr: string;
+}): CrClCalcResult | null {
+  const age = Number(params.ageStr);
+  const scr = Number(params.scrStr);
+  if (!params.ageStr.trim() || !params.scrStr.trim() || Number.isNaN(age) || Number.isNaN(scr) || scr <= 0) {
+    return null;
+  }
+
+  const height = Number(params.heightStr);
+  const hasHeight = Boolean(params.heightStr.trim()) && !Number.isNaN(height) && height > 0;
+
+  if (age < 18) {
+    if (!hasHeight) return null;
+    const crcl = Math.round(((0.413 * height) / scr) * 10) / 10;
+    if (crcl <= 0) return null;
+    return {
+      crcl,
+      formula: 'Bedside Schwartz',
+      summary: `Bedside Schwartz (ส่วนสูง ${height} cm, SCr ${scr})`,
+    };
+  }
+
+  const weight = Number(params.weightStr);
+  if (!params.weightStr.trim() || Number.isNaN(weight) || weight <= 0 || age >= 140) {
+    return null;
+  }
+
+  const sexClean = (params.sex || '').trim();
+  const isFemale = sexClean === 'หญิง' || sexClean.toLowerCase() === 'female' || sexClean.toLowerCase() === 'f';
+  const isMale = sexClean === 'ชาย' || sexClean.toLowerCase() === 'male' || sexClean.toLowerCase() === 'm';
+
+  let weightBasis: 'ABW' | 'IBW' | 'AdjBW' = 'ABW';
+  let weightUsed = weight;
+  let ibwKg: number | undefined;
+
+  if (hasHeight && height >= 152.4 && (isMale || isFemale)) {
+    const heightInches = height / 2.54;
+    const rawIbw = (isMale ? 50 : 45.5) + 2.3 * (heightInches - 60);
+    ibwKg = Math.round(rawIbw * 10) / 10;
+    if (weight > 1.2 * rawIbw) {
+      weightBasis = 'AdjBW';
+      weightUsed = rawIbw + 0.4 * (weight - rawIbw);
+    } else if (weight > rawIbw) {
+      weightBasis = 'IBW';
+      weightUsed = rawIbw;
+    } else {
+      weightBasis = 'ABW';
+      weightUsed = weight;
+    }
+  }
+
+  const sexFactor = isFemale ? 0.85 : 1;
+  const rawCrCl = (((140 - age) * weightUsed) / (72 * scr)) * sexFactor;
+  const crcl = Math.max(0, Math.round(rawCrCl * 10) / 10);
+  const wRounded = Math.round(weightUsed * 10) / 10;
+
+  const weightNote =
+    weightBasis === 'AdjBW' && ibwKg !== undefined
+      ? `ใช้ AdjBW ${wRounded} kg (IBW ${ibwKg} kg)`
+      : weightBasis === 'IBW' && ibwKg !== undefined
+      ? `ใช้ IBW ${wRounded} kg`
+      : `ใช้ ABW ${wRounded} kg`;
+
+  const sexNote = isFemale ? 'หญิง ×0.85' : isMale ? 'ชาย' : 'ไม่ระบุเพศ (ใช้ค่าชาย)';
+
+  return {
+    crcl,
+    formula: 'Cockcroft-Gault',
+    weightBasis,
+    weightUsedKg: wRounded,
+    ibwKg,
+    summary: `Cockcroft–Gault (${weightNote}, ${sexNote})`,
+  };
+}
+
 export interface DoseEvaluationMatch {
   dailyDoseMg: number | null;
   doseCategory: string;
   doseStatus: DoseStatus;
   matchedRule: DoseRuleRecord | null;
   explanation: string;
+  usedAkiLowestRule?: boolean;
 }
 
 export function evaluateDoseAgainstRules(
@@ -222,7 +320,15 @@ export function evaluateDoseAgainstRules(
   const dailyDoseMg = computeDailyDoseMg(due.dose_value, due.dose_unit, due.interval);
   const doseCategory = overrideCategory || due.dose_category || inferDoseCategory(due, indicationOptions);
 
-  if (dailyDoseMg === null || due.age_year === '' || due.crcl_ml_min === '') {
+  // Per clinical rule: if dialysis is active, follow dialysis rule regardless of AKI;
+  // if AKI is active and NOT on dialysis, use lowest recommended dose regardless of CrCl!
+  const useAkiMode = Boolean(due.aki_status) && due.dialysis === 'none';
+
+  if (
+    dailyDoseMg === null ||
+    due.age_year === '' ||
+    (!useAkiMode && due.dialysis === 'none' && due.crcl_ml_min === '')
+  ) {
     return {
       dailyDoseMg,
       doseCategory,
@@ -242,19 +348,39 @@ export function evaluateDoseAgainstRules(
     (r) => r.drug === due.drug && r.population === population && r.dialysis === due.dialysis
   );
 
-  // Match category first, fallback to any category for same renal band
-  const matchCrcl = (r: DoseRuleRecord) =>
-    due.dialysis !== 'none' || (crcl >= r.crcl_min && crcl <= r.crcl_max);
+  let matchedRule: DoseRuleRecord | null = null;
 
-  let matchedRule =
-    drugRules.find((r) => r.dose_category === doseCategory && matchCrcl(r)) ||
-    drugRules.find((r) => matchCrcl(r)) ||
-    null;
+  if (useAkiMode) {
+    // Pick the lowest recommended daily dose rule (ignoring CrCl)
+    const catPool = drugRules.filter(
+      (r) =>
+        r.dose_category === doseCategory ||
+        (due.drug === 'Sulperazone' && r.dose_category === 'renal')
+    );
+    const pool = catPool.length > 0 ? catPool : drugRules;
+    const sorted = [...pool].sort((a, b) => {
+      const aMin = a.min_daily || a.max_daily || 999999;
+      const bMin = b.min_daily || b.max_daily || 999999;
+      if (aMin !== bMin) return aMin - bMin;
+      if (a.max_daily !== b.max_daily) return a.max_daily - b.max_daily;
+      return a.crcl_min - b.crcl_min;
+    });
+    matchedRule = sorted[0] || null;
+  } else {
+    // Match category first, fallback to any category for same renal band
+    const matchCrcl = (r: DoseRuleRecord) =>
+      due.dialysis !== 'none' || (crcl >= r.crcl_min && crcl <= r.crcl_max);
 
-  // Special case: Sulperazone adult renal impairment overrides usual/severe when CrCl <= 30
-  if (!matchedRule && due.drug === 'Sulperazone' && population === 'adult' && crcl <= 30) {
     matchedRule =
-      drugRules.find((r) => r.dose_category === 'renal' && matchCrcl(r)) || null;
+      drugRules.find((r) => r.dose_category === doseCategory && matchCrcl(r)) ||
+      drugRules.find((r) => matchCrcl(r)) ||
+      null;
+
+    // Special case: Sulperazone adult renal impairment overrides usual/severe when CrCl <= 30
+    if (!matchedRule && due.drug === 'Sulperazone' && population === 'adult' && crcl <= 30) {
+      matchedRule =
+        drugRules.find((r) => r.dose_category === 'renal' && matchCrcl(r)) || null;
+    }
   }
 
   if (!matchedRule) {
@@ -263,7 +389,7 @@ export function evaluateDoseAgainstRules(
       doseCategory,
       doseStatus: '',
       matchedRule: null,
-      explanation: `ไม่พบเกณฑ์ในตาราง DoseRules สำหรับ ${due.drug} (${population}, ${due.dialysis}, CrCl ${crcl})`,
+      explanation: `ไม่พบเกณฑ์ในตาราง DoseRules สำหรับ ${due.drug} (${population}, ${due.dialysis}, CrCl ${due.crcl_ml_min || '-'})`,
     };
   }
 
@@ -308,12 +434,17 @@ export function evaluateDoseAgainstRules(
       ? `${Math.round(minTargetMg).toLocaleString()} mg/day`
       : `${Math.round(minTargetMg).toLocaleString()}–${Math.round(maxTargetMg).toLocaleString()} mg/day`;
 
+  const prefix = useAkiMode
+    ? 'โหมด AKI (ใช้ขนาดยาต่ำสุดที่แนะนำ ไม่คำนึงถึง CrCl) — '
+    : '';
+
   return {
     dailyDoseMg,
     doseCategory,
     doseStatus,
     matchedRule,
-    explanation: `เกณฑ์อ้างอิง: ${matchedRule.recommended_regimen} (${rangeText}${
+    usedAkiLowestRule: useAkiMode,
+    explanation: `${prefix}เกณฑ์อ้างอิง: ${matchedRule.recommended_regimen} (${rangeText}${
       matchedRule.daily_cap_mg > 0 ? `, เพดาน ${matchedRule.daily_cap_mg.toLocaleString()} mg/day` : ''
     })`,
   };

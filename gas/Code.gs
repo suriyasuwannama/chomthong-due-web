@@ -27,6 +27,7 @@ const TABS = {
   DOSE_RULES: 'DoseRules',
   DEESCALATE: 'DeEscalate',
   CONTINUATION: 'Continuation',
+  CONSULTS: 'Consults',
 };
 
 const KEY_COL_BY_TAB = {
@@ -39,6 +40,7 @@ const KEY_COL_BY_TAB = {
   DoseRules: 0,
   DeEscalate: 0,
   Continuation: 0,
+  Consults: 0,
 };
 
 function getSpreadsheet_() {
@@ -61,7 +63,7 @@ function doGet() {
   return jsonOut_({
     ok: true,
     service: 'Chomthong Hospital DUE Backend API',
-    version: '2.2',
+    version: '2.3',
     spreadsheetId: SPREADSHEET_ID,
   });
 }
@@ -76,7 +78,7 @@ function doPost(e) {
     const action = String(body.action || '').trim();
 
     if (action === 'ping') {
-      return jsonOut_({ ok: true, service: 'Chomthong Hospital DUE Backend API', version: '2.2' });
+      return jsonOut_({ ok: true, service: 'Chomthong Hospital DUE Backend API', version: '2.3' });
     }
     if (action === 'login') {
       return jsonOut_(handleLogin_(body));
@@ -521,6 +523,7 @@ function handleBootstrap_(session) {
   const culturesAll = readTabDisplayValues_(TABS.CULTURES);
   const deEscAll = readTabDisplayValues_(TABS.DEESCALATE);
   const contAll = readTabDisplayValues_(TABS.CONTINUATION);
+  const consultsAll = readTabDisplayValues_(TABS.CONSULTS);
   const master = getCachedMasterData_();
 
   if (!isDoctor && !isApprover) {
@@ -545,13 +548,15 @@ function handleBootstrap_(session) {
         DoseRules: master.DoseRules,
         DeEscalate: deEscAll,
         Continuation: contAll,
+        Consults: consultsAll,
       },
     };
   }
 
-  // แพทย์ (doctor) เห็นเฉพาะใบของตัวเอง; แพทย์ผู้อนุมัติ (approver) เห็นใบของตัวเอง + ใบขอใช้ยาต่อที่ส่งมาขออนุมัติจากแพทย์ทุกคน
+  // แพทย์ (doctor) เห็นใบของตัวเอง + Consult ที่ส่งถึงตน; แพทย์ผู้อนุมัติ (approver) เห็นใบขอใช้ยาต่อที่ส่งมาขออนุมัติด้วย
   const ownDueIds = {};
   const reviewDueIds = {};
+  const consultDueIds = {};
   const allowedDueIds = {};
   const allowedHnList = [];
 
@@ -565,6 +570,13 @@ function handleBootstrap_(session) {
     }
   }
 
+  for (var cn = 1; cn < consultsAll.length; cn++) {
+    if (String(consultsAll[cn][4] || '').trim() === session.user_id) {
+      var cnDueId = String(consultsAll[cn][1] || '').trim();
+      if (cnDueId) consultDueIds[cnDueId] = true;
+    }
+  }
+
   const dueFiltered = dueAll.length > 0 ? [dueAll[0]] : [];
   const visitKeys = {};
   for (var i = 1; i < dueAll.length; i++) {
@@ -575,7 +587,8 @@ function handleBootstrap_(session) {
     if (fillStatus === 'deleted') continue;
     var isOwn = docId === session.user_id;
     var isReviewRef = isApprover && Boolean(reviewDueIds[dueId]);
-    if (isOwn || isReviewRef) {
+    var isConsultRef = Boolean(consultDueIds[dueId]);
+    if (isOwn || isReviewRef || isConsultRef) {
       dueFiltered.push(row);
       allowedDueIds[dueId] = true;
       if (isOwn) ownDueIds[dueId] = true;
@@ -629,6 +642,17 @@ function handleBootstrap_(session) {
     }
   }
 
+  // Consults: แพทย์เห็น Consult ที่ระบุชื่อตัวเอง หรือผูกกับใบ DUE ของตัวเอง
+  const consultsFiltered = consultsAll.length > 0 ? [consultsAll[0]] : [];
+  for (var cj = 1; cj < consultsAll.length; cj++) {
+    var cRow = consultsAll[cj];
+    var targetDoc = String(cRow[4] || '').trim();
+    var cDue = String(cRow[1] || '').trim();
+    if (targetDoc === session.user_id || ownDueIds[cDue]) {
+      consultsFiltered.push(cRow);
+    }
+  }
+
   return {
     ok: true,
     user: session,
@@ -642,6 +666,7 @@ function handleBootstrap_(session) {
       DoseRules: master.DoseRules,
       DeEscalate: filterBySet(deEscAll, 1, ownDueIds),
       Continuation: contFiltered,
+      Consults: consultsFiltered,
     },
   };
 }
@@ -679,7 +704,12 @@ function isOwnerOfDue_(dueId, userId) {
 function assertCanUpdateRow_(session, tabName, existingRow) {
   if (session.role === 'pharmacist') return;
   if (session.role === 'nurse') {
-    if (tabName === TABS.DUE || tabName === TABS.DEESCALATE || tabName === TABS.CONTINUATION) {
+    if (
+      tabName === TABS.DUE ||
+      tabName === TABS.DEESCALATE ||
+      tabName === TABS.CONTINUATION ||
+      tabName === TABS.CONSULTS
+    ) {
       return;
     }
     throw new Error('พยาบาลไม่มีสิทธิ์แก้ไขแท็บ ' + tabName);
@@ -706,6 +736,14 @@ function assertCanUpdateRow_(session, tabName, existingRow) {
       throw new Error('แพทย์แก้ไขได้เฉพาะใบขอใช้ยาต่อของตนเองเท่านั้น');
     }
     return;
+  }
+  if (tabName === TABS.CONSULTS) {
+    var targetDocId = String(existingRow[4] || '').trim();
+    var consultDueId = String(existingRow[1] || '').trim();
+    if (targetDocId === session.user_id || isOwnerOfDue_(consultDueId, session.user_id)) {
+      return;
+    }
+    throw new Error('แพทย์สามารถตอบกลับได้เฉพาะ Consult ที่ส่งถึงตนเองเท่านั้น');
   }
   throw new Error('ไม่มีสิทธิ์แก้ไขแท็บ ' + tabName);
 }
@@ -857,6 +895,18 @@ function handleUpdateRow_(session, body) {
         preserved[18] = finalValues[18]; // approved_at
         finalValues = preserved;
       }
+    }
+
+    // หากแพทย์/พยาบาลตอบกลับ Consult ให้คงข้อความเดิมของเภสัชกรไว้และอัปเดตเฉพาะช่องคำตอบ
+    if (tabName === TABS.CONSULTS && session.role !== 'pharmacist') {
+      var preservedConsult = found.rowData.slice();
+      while (preservedConsult.length < finalValues.length) preservedConsult.push('');
+      preservedConsult[6] = 'replied';          // status
+      preservedConsult[7] = finalValues[7];     // doctor_reply
+      preservedConsult[8] = finalValues[8];     // replied_by
+      preservedConsult[9] = finalValues[9];     // replied_at
+      preservedConsult[11] = finalValues[11];   // updated_at
+      finalValues = preservedConsult;
     }
 
     writeRowPreservingText_(sheet, found.rowNum, finalValues);

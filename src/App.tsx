@@ -8,6 +8,7 @@ import {
   FileText,
   LogOut,
   Menu,
+  MessageSquare,
   RefreshCw,
   ShieldCheck,
   SlidersHorizontal,
@@ -16,6 +17,7 @@ import {
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { AuthGate } from './components/AuthGate';
 import { ConfirmMutationModal } from './components/ConfirmMutationModal';
+import { ConsultsView } from './components/ConsultsView';
 import { ContinuationView } from './components/ContinuationView';
 import { DashboardView } from './components/DashboardView';
 import { DeEscalateView } from './components/DeEscalateView';
@@ -34,14 +36,29 @@ import { loadAllDatabaseTabs } from './services/sheetsDb';
 import type { DatabaseSnapshot, PendingMutation, UserRecord } from './types/due';
 import { isOverdue, needsPharmacistDoseAck } from './utils/clinical';
 
-type RouteTab = 'due' | 'de-escalate' | 'continuation' | 'dashboard' | 'dose-rules' | 'users';
+type RouteTab =
+  | 'due'
+  | 'de-escalate'
+  | 'continuation'
+  | 'consults'
+  | 'dashboard'
+  | 'dose-rules'
+  | 'users';
 
 function parseHash(): { tab: RouteTab; dueId: string | null } {
   if (typeof window === 'undefined') return { tab: 'due', dueId: null };
   const raw = window.location.hash.replace(/^#\/?/, '');
   const parts = raw.split('/').filter(Boolean);
   const first = parts[0] as RouteTab | undefined;
-  const validTabs: RouteTab[] = ['due', 'de-escalate', 'continuation', 'dashboard', 'dose-rules', 'users'];
+  const validTabs: RouteTab[] = [
+    'due',
+    'de-escalate',
+    'continuation',
+    'consults',
+    'dashboard',
+    'dose-rules',
+    'users',
+  ];
   if (!first || !validTabs.includes(first)) return { tab: 'due', dueId: null };
   if (first === 'due' && parts[1]) return { tab: 'due', dueId: decodeURIComponent(parts[1]) };
   return { tab: first, dueId: null };
@@ -150,10 +167,22 @@ export default function App() {
   // Live pending/overdue counts for sidebar badges
   const badgeCounts = useMemo(() => {
     if (!db || !currentUser) {
-      return { due: 0, dueOverdue: 0, doseAck: 0, deesc: 0, cont: 0, pendingApprovals: 0, reviewRules: 0 };
+      return {
+        due: 0,
+        dueOverdue: 0,
+        doseAck: 0,
+        deesc: 0,
+        cont: 0,
+        pendingApprovals: 0,
+        openConsultsForDoc: 0,
+        repliedConsultsForPharm: 0,
+        consultBadge: 0,
+        reviewRules: 0,
+      };
     }
     const isDocLike = currentUser.role === 'doctor' || currentUser.role === 'approver';
     const isApprover = currentUser.role === 'approver';
+    const isPharmacist = currentUser.role === 'pharmacist';
     const dueMap = new Map(db.dues.map((d) => [d.due_id, d]));
 
     let due = 0;
@@ -166,7 +195,7 @@ export default function App() {
         due += 1;
         if (isOverdue(d.due_date, d.fill_status)) dueOverdue += 1;
       }
-      if (currentUser.role === 'pharmacist' && needsPharmacistDoseAck(d)) {
+      if (isPharmacist && needsPharmacistDoseAck(d)) {
         doseAck += 1;
       }
     }
@@ -186,7 +215,7 @@ export default function App() {
       const p = dueMap.get(ct.due_id);
       if (!p || p.fill_status === 'deleted') continue;
       if (ct.status === 'pending_approval') {
-        if (isApprover || currentUser.role === 'pharmacist') {
+        if (isApprover || isPharmacist) {
           pendingApprovals += 1;
           cont += 1;
         }
@@ -197,8 +226,41 @@ export default function App() {
       cont += 1;
     }
 
+    let openConsultsForDoc = 0;
+    let repliedConsultsForPharm = 0;
+    for (const c of db.consults) {
+      const p = dueMap.get(c.due_id);
+      if (p && p.fill_status === 'deleted') continue;
+      if (
+        isDocLike &&
+        c.status === 'open' &&
+        (c.doctor_id === currentUser.user_id || p?.doctor_id === currentUser.user_id)
+      ) {
+        openConsultsForDoc += 1;
+      }
+      if (isPharmacist && c.status === 'replied') {
+        repliedConsultsForPharm += 1;
+      }
+    }
+    const consultBadge = isPharmacist
+      ? repliedConsultsForPharm
+      : isDocLike
+      ? openConsultsForDoc
+      : 0;
+
     const reviewRules = db.doseRules.filter((r) => r.needs_review).length;
-    return { due, dueOverdue, doseAck, deesc, cont, pendingApprovals, reviewRules };
+    return {
+      due,
+      dueOverdue,
+      doseAck,
+      deesc,
+      cont,
+      pendingApprovals,
+      openConsultsForDoc,
+      repliedConsultsForPharm,
+      consultBadge,
+      reviewRules,
+    };
   }, [db, currentUser]);
 
   // Unauthenticated -> Email/Password Login Screen
@@ -215,6 +277,7 @@ export default function App() {
     due: selectedDue ? `ใบ DUE: ${selectedDue.due_id}` : 'ใบประเมินการใช้ยา (DUE)',
     'de-escalate': 'ใบ De-escalate (วันที่ 6)',
     continuation: 'ใบขอใช้ยาต่อเนื่อง / Review treatment (วันที่ 8, 14, 21...)',
+    consults: 'Pharmacist Note / Consult (เภสัชกร ↔ แพทย์)',
     dashboard: 'แดชบอร์ดสรุปผล DUE',
     'dose-rules': 'ตารางเกณฑ์ขนาดยา (DoseRules)',
     users: 'จัดการผู้ใช้งาน (Users)',
@@ -295,6 +358,21 @@ export default function App() {
               <span>ใบขอใช้ยาต่อ</span>
             </span>
             {badgeCounts.cont > 0 && <span className="nav-badge urgent">{badgeCounts.cont}</span>}
+          </button>
+
+          <button
+            id="nav-consults"
+            type="button"
+            className={`nav-item ${route.tab === 'consults' ? 'active' : ''}`}
+            onClick={() => navigate('consults')}
+          >
+            <span className="nav-item-left">
+              <MessageSquare size={17} />
+              <span>Consult เภสัช↔แพทย์</span>
+            </span>
+            {badgeCounts.consultBadge > 0 && (
+              <span className="nav-badge urgent">{badgeCounts.consultBadge}</span>
+            )}
           </button>
 
           <div className="nav-section-label">รายงานและการจัดการ</div>
@@ -478,6 +556,66 @@ export default function App() {
               </div>
             )}
 
+          {(currentUser.role === 'doctor' || currentUser.role === 'approver') &&
+            badgeCounts.openConsultsForDoc > 0 &&
+            route.tab !== 'consults' && (
+              <div
+                className="alert alert-danger"
+                role="alert"
+                style={{
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  flexWrap: 'wrap',
+                  gap: 10,
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                  <MessageSquare size={18} style={{ flexShrink: 0 }} />
+                  <span>
+                    <strong>แจ้งเตือน Consult จากเภสัชกร:</strong> มีข้อความสอบถามรอท่านตอบกลับ{' '}
+                    <strong>{badgeCounts.openConsultsForDoc} รายการ</strong>
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={() => navigate('consults')}
+                >
+                  ไปตอบ Consult
+                </button>
+              </div>
+            )}
+
+          {currentUser.role === 'pharmacist' &&
+            badgeCounts.repliedConsultsForPharm > 0 &&
+            route.tab !== 'consults' && (
+              <div
+                className="alert alert-info"
+                role="status"
+                style={{
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  flexWrap: 'wrap',
+                  gap: 10,
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                  <MessageSquare size={18} style={{ flexShrink: 0 }} />
+                  <span>
+                    <strong>แพทย์ตอบกลับ Consult แล้ว:</strong> มีคำตอบจากแพทย์รอเภสัชกรรับทราบ/ปิดเคส{' '}
+                    <strong>{badgeCounts.repliedConsultsForPharm} รายการ</strong>
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => navigate('consults')}
+                >
+                  ไปดูคำตอบ
+                </button>
+              </div>
+            )}
+
           {route.tab === 'due' && !selectedDue && (
             <DueListView
               db={db}
@@ -511,6 +649,15 @@ export default function App() {
             <ContinuationView
               db={db}
               currentUser={currentUser}
+              onRequestMutation={setPendingMutation}
+            />
+          )}
+
+          {route.tab === 'consults' && (
+            <ConsultsView
+              db={db}
+              currentUser={currentUser}
+              onSelectDue={(id) => navigate('due', id)}
               onRequestMutation={setPendingMutation}
             />
           )}
