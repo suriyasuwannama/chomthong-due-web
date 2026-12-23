@@ -1,12 +1,13 @@
-import { AlertCircle, KeyRound, UserPlus, X } from 'lucide-react';
+import { AlertCircle, CheckCircle2, KeyRound, Send, UserPlus, X } from 'lucide-react';
 import { useState } from 'react';
+import { sendTestLineToUser } from '../services/gasApi';
+import { createUserAccount, updateUserAccount } from '../services/sheetsDb';
 import type {
   DatabaseSnapshot,
   PendingMutation,
   UserRecord,
   UserRole,
 } from '../types/due';
-import { createUserAccount, updateUserAccount } from '../services/sheetsDb';
 
 interface UsersViewProps {
   db: DatabaseSnapshot;
@@ -33,6 +34,14 @@ export function UsersView({ db, onRequestMutation }: UsersViewProps) {
   // Reset password modal
   const [resetTarget, setResetTarget] = useState<UserRecord | null>(null);
   const [newPassword, setNewPassword] = useState('');
+
+  // Test LINE push feedback
+  const [testingLineId, setTestingLineId] = useState<string | null>(null);
+  const [lineNotice, setLineNotice] = useState<{ kind: 'success' | 'danger'; text: string } | null>(
+    null
+  );
+
+  const pendingLineUsers = db.users.filter((u) => !u.active && Boolean(u.line_id));
 
   const handleCreate = (e: React.FormEvent) => {
     e.preventDefault();
@@ -86,16 +95,43 @@ export function UsersView({ db, onRequestMutation }: UsersViewProps) {
 
   const toggleActive = (u: UserRecord) => {
     const nextActive = !u.active;
+    const isApprovingLineUser = nextActive && Boolean(u.line_id && u.line_id.startsWith('U'));
     onRequestMutation({
-      title: nextActive ? 'ยืนยันเปิดใช้งานบัญชี' : 'ยืนยันปิดใช้งานบัญชี',
+      title: isApprovingLineUser
+        ? 'ยืนยันอนุมัติผู้ใช้งานใหม่ (LINE)'
+        : nextActive
+        ? 'ยืนยันเปิดใช้งานบัญชี'
+        : 'ยืนยันปิดใช้งานบัญชี',
       actionDescription: `${nextActive ? 'เปิดใช้งาน' : 'ปิดใช้งาน'} บัญชี ${u.name} (${u.user_id})`,
       targetSheet: `Users (${u.user_id})`,
       affectedCount: 1,
       danger: !nextActive,
+      detailLines: isApprovingLineUser
+        ? ['ระบบจะส่งข้อความแจ้งเตือนทาง LINE ให้ผู้ใช้งานทราบทันทีว่าบัญชีได้รับการอนุมัติแล้ว']
+        : undefined,
       execute: async () => {
         await updateUserAccount({ user_id: u.user_id, active: nextActive });
       },
     });
+  };
+
+  const handleTestLinePush = async (u: UserRecord) => {
+    setTestingLineId(u.user_id);
+    setLineNotice(null);
+    try {
+      const res = await sendTestLineToUser(u.user_id);
+      setLineNotice({
+        kind: 'success',
+        text: `ส่งการ์ดแจ้งเตือนทดสอบไปยัง LINE ของ ${res.sentTo} เรียบร้อยแล้ว (งานค้าง ${res.totalPending} รายการ)`,
+      });
+    } catch (e) {
+      setLineNotice({
+        kind: 'danger',
+        text: e instanceof Error ? e.message : String(e),
+      });
+    } finally {
+      setTestingLineId(null);
+    }
   };
 
   const handleResetPassword = (e: React.FormEvent) => {
@@ -118,12 +154,12 @@ export function UsersView({ db, onRequestMutation }: UsersViewProps) {
   };
 
   return (
-    <div>
-      <div className="toolbar">
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+      <div className="toolbar" style={{ marginBottom: 0 }}>
         <div>
           <h2 style={{ fontSize: '1.05rem' }}>จัดการผู้ใช้งานและสิทธิ์ (Users)</h2>
           <p style={{ fontSize: '0.84rem', color: 'var(--text-muted)' }}>
-            กำหนดบัญชีแพทย์ พยาบาล และเภสัชกร พร้อมตั้งรหัสผ่านแบบเข้ารหัส SHA-256 (ไม่ต้องแชร์ไฟล์ Sheet ให้แพทย์/พยาบาล)
+            กำหนดบัญชีแพทย์ พยาบาล เภสัชกร อนุมัติผู้สมัครใหม่จาก LINE และทดสอบส่งแจ้งเตือน LINE
           </p>
         </div>
         <button
@@ -140,6 +176,70 @@ export function UsersView({ db, onRequestMutation }: UsersViewProps) {
         </button>
       </div>
 
+      {lineNotice && (
+        <div
+          className={`alert ${lineNotice.kind === 'success' ? 'alert-success' : 'alert-danger'}`}
+          role="status"
+          style={{ marginBottom: 0 }}
+        >
+          {lineNotice.kind === 'success' ? (
+            <CheckCircle2 size={17} style={{ flexShrink: 0 }} />
+          ) : (
+            <AlertCircle size={17} style={{ flexShrink: 0 }} />
+          )}
+          <span>{lineNotice.text}</span>
+        </div>
+      )}
+
+      {/* Pending LINE Registrations (Option A: Pharmacist Approval) */}
+      {pendingLineUsers.length > 0 && (
+        <div className="card" style={{ borderColor: 'var(--warning-border)' }}>
+          <div className="card-header" style={{ background: '#fffbeb' }}>
+            <div style={{ fontWeight: 700, color: '#92400e' }}>
+              ผู้ใช้งานใหม่ลงทะเบียนผ่าน LINE รอเภสัชกรอนุมัติ ({pendingLineUsers.length} คน)
+            </div>
+          </div>
+          <div className="card-body" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            {pendingLineUsers.map((u) => (
+              <div
+                key={u.user_id}
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  flexWrap: 'wrap',
+                  gap: 10,
+                  padding: '10px 12px',
+                  background: 'var(--bg-muted)',
+                  borderRadius: 'var(--radius-sm)',
+                  border: '1px solid var(--border-subtle)',
+                }}
+              >
+                <div>
+                  <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                    <span className="mono badge badge-info">{u.user_id}</span>
+                    <strong>{u.name}</strong>
+                    <span className="badge badge-warning">{ROLE_LABELS[u.role]}</span>
+                  </div>
+                  <div style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', marginTop: 3 }}>
+                    อีเมล: <span className="mono">{u.email}</span> • เชื่อม LINE แล้ว
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  style={{ background: '#15803d', borderColor: '#15803d' }}
+                  onClick={() => toggleActive(u)}
+                >
+                  <CheckCircle2 size={15} />
+                  อนุมัติเปิดใช้งาน (+ แจ้ง LINE)
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
       <div className="surface">
         <div className="table-wrap">
           <table className="data-table">
@@ -149,91 +249,117 @@ export function UsersView({ db, onRequestMutation }: UsersViewProps) {
                 <th>ชื่อ-นามสกุล</th>
                 <th>อีเมล</th>
                 <th>บทบาท</th>
-                <th>LINE ID</th>
+                <th>LINE</th>
                 <th>สถานะ</th>
-                <th style={{ width: 220 }}>จัดการ</th>
+                <th style={{ width: 280 }}>จัดการ</th>
               </tr>
             </thead>
             <tbody>
-              {db.users.map((u) => (
-                <tr key={u.user_id}>
-                  <td className="mono" style={{ fontWeight: 600 }}>
-                    {u.user_id}
-                  </td>
-                  <td>{u.name}</td>
-                  <td className="mono">{u.email}</td>
-                  <td>
-                    <span
-                      className={`badge ${
-                        u.role === 'pharmacist'
-                          ? 'badge-info'
-                          : u.role === 'approver'
-                          ? 'badge-warning'
-                          : u.role === 'doctor'
-                          ? 'badge-success'
-                          : 'badge-neutral'
-                      }`}
-                    >
-                      {ROLE_LABELS[u.role]}
-                    </span>
-                  </td>
-                  <td className="mono">{u.line_id || '-'}</td>
-                  <td>
-                    {u.active ? (
-                      <span className="badge badge-success">ใช้งานอยู่</span>
-                    ) : (
-                      <span className="badge badge-danger">ปิดใช้งาน</span>
-                    )}
-                  </td>
-                  <td>
-                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                      {(u.role === 'doctor' || u.role === 'approver') && (
+              {db.users.map((u) => {
+                const hasLine = Boolean(u.line_id && u.line_id.startsWith('U'));
+                return (
+                  <tr key={u.user_id}>
+                    <td className="mono" style={{ fontWeight: 600 }}>
+                      {u.user_id}
+                    </td>
+                    <td>{u.name}</td>
+                    <td className="mono">{u.email}</td>
+                    <td>
+                      <span
+                        className={`badge ${
+                          u.role === 'pharmacist'
+                            ? 'badge-info'
+                            : u.role === 'approver'
+                            ? 'badge-warning'
+                            : u.role === 'doctor'
+                            ? 'badge-success'
+                            : 'badge-neutral'
+                        }`}
+                      >
+                        {ROLE_LABELS[u.role]}
+                      </span>
+                    </td>
+                    <td>
+                      {hasLine ? (
+                        <span className="badge badge-success" title={u.line_id}>
+                          เชื่อม LINE แล้ว
+                        </span>
+                      ) : (
+                        <span style={{ color: 'var(--text-muted)', fontSize: '0.82rem' }}>
+                          {u.line_id || 'ยังไม่ผูก'}
+                        </span>
+                      )}
+                    </td>
+                    <td>
+                      {u.active ? (
+                        <span className="badge badge-success">ใช้งานอยู่</span>
+                      ) : (
+                        <span className="badge badge-danger">
+                          {hasLine ? 'รออนุมัติ' : 'ปิดใช้งาน'}
+                        </span>
+                      )}
+                    </td>
+                    <td>
+                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                        {hasLine && u.active && (
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            disabled={testingLineId === u.user_id}
+                            onClick={() => handleTestLinePush(u)}
+                          >
+                            <Send size={13} />
+                            {testingLineId === u.user_id ? 'กำลังส่ง...' : 'ทดสอบ LINE'}
+                          </button>
+                        )}
+                        {(u.role === 'doctor' || u.role === 'approver') && (
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => {
+                              const nextRole: UserRole = u.role === 'approver' ? 'doctor' : 'approver';
+                              onRequestMutation({
+                                title:
+                                  nextRole === 'approver'
+                                    ? 'ตั้งเป็นแพทย์ผู้อนุมัติ'
+                                    : 'เปลี่ยนกลับเป็นแพทย์ทั่วไป',
+                                actionDescription: `เปลี่ยนบทบาทของ ${u.name} (${u.user_id}) เป็น ${ROLE_LABELS[nextRole]}`,
+                                targetSheet: `Users (${u.user_id})`,
+                                affectedCount: 1,
+                                execute: async () => {
+                                  await updateUserAccount({
+                                    user_id: u.user_id,
+                                    role: nextRole,
+                                  });
+                                },
+                              });
+                            }}
+                          >
+                            {u.role === 'approver' ? 'ยกเลิกผู้อนุมัติ' : 'ตั้งเป็นผู้อนุมัติ'}
+                          </button>
+                        )}
                         <button
                           type="button"
                           className="btn btn-sm"
                           onClick={() => {
-                            const nextRole: UserRole = u.role === 'approver' ? 'doctor' : 'approver';
-                            onRequestMutation({
-                              title:
-                                nextRole === 'approver'
-                                  ? 'ตั้งเป็นแพทย์ผู้อนุมัติ'
-                                  : 'เปลี่ยนกลับเป็นแพทย์ทั่วไป',
-                              actionDescription: `เปลี่ยนบทบาทของ ${u.name} (${u.user_id}) เป็น ${ROLE_LABELS[nextRole]}`,
-                              targetSheet: `Users (${u.user_id})`,
-                              affectedCount: 1,
-                              execute: async () => {
-                                await updateUserAccount({
-                                  user_id: u.user_id,
-                                  role: nextRole,
-                                });
-                              },
-                            });
+                            setResetTarget(u);
+                            setNewPassword('');
                           }}
                         >
-                          {u.role === 'approver' ? 'ยกเลิกผู้อนุมัติ' : 'ตั้งเป็นผู้อนุมัติ'}
+                          <KeyRound size={14} /> รหัสผ่าน
                         </button>
-                      )}
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        onClick={() => {
-                          setResetTarget(u);
-                          setNewPassword('');
-                        }}
-                      >
-                        <KeyRound size={14} /> รหัสผ่าน
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        onClick={() => toggleActive(u)}
-                      >
-                        {u.active ? 'ปิดใช้งาน' : 'เปิดใช้งาน'}
-                      </button>
-                    </div>
-                  </td>
-                </tr>
-              ))}
+                        <button
+                          type="button"
+                          className={`btn btn-sm ${!u.active && hasLine ? 'btn-primary' : ''}`}
+                          onClick={() => toggleActive(u)}
+                        >
+                          {u.active ? 'ปิดใช้งาน' : hasLine ? 'อนุมัติ' : 'เปิดใช้งาน'}
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>

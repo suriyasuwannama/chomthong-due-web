@@ -139,3 +139,126 @@ export async function logoutSession(): Promise<void> {
     }
   }
 }
+
+async function postGasRaw<T extends GasResponseBase>(
+  payload: Record<string, unknown>
+): Promise<T> {
+  const apiUrl = getConfiguredGasUrl();
+  if (!apiUrl) {
+    throw new Error('ยังไม่ได้ตั้งค่า Apps Script Web App URL');
+  }
+  const res = await fetch(apiUrl, {
+    method: 'POST',
+    redirect: 'follow',
+    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+    body: JSON.stringify(payload),
+  });
+  const text = await res.text();
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    throw new Error('ได้รับการตอบกลับที่ไม่ใช่ JSON จาก Apps Script');
+  }
+}
+
+export type LiffLoginResult =
+  | { status: 'ok'; token: string; user: UserRecord }
+  | { status: 'not_linked'; lineUserId: string; lineDisplayName: string }
+  | { status: 'pending_approval'; user: UserRecord; message: string };
+
+export async function loginWithLiff(idToken: string): Promise<LiffLoginResult> {
+  const json = await postGasRaw<
+    GasResponseBase & {
+      token?: string;
+      user?: UserRecord;
+      lineUserId?: string;
+      lineDisplayName?: string;
+    }
+  >({
+    action: 'liffLogin',
+    idToken,
+  });
+
+  if (json.ok && json.token && json.user) {
+    sessionToken = json.token;
+    sessionUser = json.user;
+    return { status: 'ok', token: json.token, user: json.user };
+  }
+
+  if (json.code === 'LINE_NOT_LINKED') {
+    return {
+      status: 'not_linked',
+      lineUserId: json.lineUserId || '',
+      lineDisplayName: json.lineDisplayName || '',
+    };
+  }
+
+  if (json.code === 'PENDING_APPROVAL' && json.user) {
+    return {
+      status: 'pending_approval',
+      user: json.user,
+      message: json.error || 'บัญชีของท่านอยู่ระหว่างรอเภสัชกรอนุมัติเปิดใช้งาน',
+    };
+  }
+
+  throw new Error(json.error || 'ไม่สามารถเข้าสู่ระบบด้วย LINE ได้');
+}
+
+export async function registerWithLiff(params: {
+  idToken: string;
+  name: string;
+  email: string;
+  password: string;
+  role: 'doctor' | 'nurse' | 'pharmacist';
+}): Promise<{ user: UserRecord; pendingApproval: boolean }> {
+  const res = await callGasApi<
+    GasResponseBase & { user: UserRecord; pendingApproval?: boolean }
+  >(
+    {
+      action: 'liffRegister',
+      idToken: params.idToken,
+      name: params.name.trim(),
+      email: params.email.trim(),
+      password: params.password,
+      role: params.role,
+    },
+    { requireAuth: false }
+  );
+  return { user: res.user, pendingApproval: Boolean(res.pendingApproval) };
+}
+
+export async function bindWithLiff(params: {
+  idToken: string;
+  identifier: string;
+  password: string;
+}): Promise<{ token?: string; user: UserRecord; pendingApproval?: boolean }> {
+  const res = await callGasApi<
+    GasResponseBase & { token?: string; user: UserRecord; pendingApproval?: boolean }
+  >(
+    {
+      action: 'liffBind',
+      idToken: params.idToken,
+      identifier: params.identifier.trim(),
+      password: params.password,
+    },
+    { requireAuth: false }
+  );
+  if (res.token && res.user) {
+    sessionToken = res.token;
+    sessionUser = res.user;
+  }
+  return { token: res.token, user: res.user, pendingApproval: res.pendingApproval };
+}
+
+export async function sendTestLineToUser(
+  userId: string
+): Promise<{ sentTo: string; totalPending: number }> {
+  const res = await callGasApi<
+    GasResponseBase & { sentTo: string; totalPending: number }
+  >({
+    action: 'sendTestLine',
+    user_id: userId,
+  });
+  return { sentTo: res.sentTo, totalPending: res.totalPending };
+}
+

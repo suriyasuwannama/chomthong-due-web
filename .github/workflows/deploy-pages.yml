@@ -30,6 +30,7 @@ jobs:
       - name: Build
         env:
           VITE_GAS_API_URL: ${{ vars.VITE_GAS_API_URL }}
+          VITE_LIFF_ID: ${{ vars.VITE_LIFF_ID }}
         run: npm run build
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v3

@@ -24,14 +24,19 @@ import { DeEscalateView } from './components/DeEscalateView';
 import { DoseRulesView } from './components/DoseRulesView';
 import { DueDetailForm } from './components/DueDetailForm';
 import { DueListView } from './components/DueListView';
+import { LiffRegisterView } from './components/LiffRegisterView';
+import { QuickDoctorView } from './components/QuickDoctorView';
+import type { QuickSection } from './components/QuickDoctorView';
 import { UsersView } from './components/UsersView';
 import {
   DEFAULT_SPREADSHEET_ID,
   clearSession,
   getSessionToken,
   loginWithEmailPassword,
+  loginWithLiff,
   logoutSession,
 } from './services/gasApi';
+import { initializeLiff, isLiffLaunchUrl, triggerLiffLogin } from './services/liff';
 import { loadAllDatabaseTabs } from './services/sheetsDb';
 import type { DatabaseSnapshot, PendingMutation, UserRecord } from './types/due';
 import { isOverdue, needsPharmacistDoseAck } from './utils/clinical';
@@ -43,12 +48,30 @@ type RouteTab =
   | 'consults'
   | 'dashboard'
   | 'dose-rules'
-  | 'users';
+  | 'users'
+  | 'quick'
+  | 'liff-register';
 
-function parseHash(): { tab: RouteTab; dueId: string | null } {
-  if (typeof window === 'undefined') return { tab: 'due', dueId: null };
-  const raw = window.location.hash.replace(/^#\/?/, '');
-  const parts = raw.split('/').filter(Boolean);
+const VALID_QUICK_SECTIONS: QuickSection[] = [
+  'due',
+  'de-escalate',
+  'continuation',
+  'consults',
+  'approvals',
+];
+
+function parseLocationRoute(): {
+  tab: RouteTab;
+  dueId: string | null;
+  quickSection: QuickSection;
+} {
+  if (typeof window === 'undefined') {
+    return { tab: 'due', dueId: null, quickSection: 'due' };
+  }
+
+  // 1. Check URL hash first (supports in-app navigation)
+  const rawHash = window.location.hash.replace(/^#\/?/, '');
+  const parts = rawHash.split('/').filter(Boolean);
   const first = parts[0] as RouteTab | undefined;
   const validTabs: RouteTab[] = [
     'due',
@@ -58,14 +81,46 @@ function parseHash(): { tab: RouteTab; dueId: string | null } {
     'dashboard',
     'dose-rules',
     'users',
+    'quick',
+    'liff-register',
   ];
-  if (!first || !validTabs.includes(first)) return { tab: 'due', dueId: null };
-  if (first === 'due' && parts[1]) return { tab: 'due', dueId: decodeURIComponent(parts[1]) };
-  return { tab: first, dueId: null };
+
+  if (first && validTabs.includes(first)) {
+    if (first === 'due' && parts[1]) {
+      return { tab: 'due', dueId: decodeURIComponent(parts[1]), quickSection: 'due' };
+    }
+    if (first === 'quick') {
+      const sec = parts[1] as QuickSection | undefined;
+      return {
+        tab: 'quick',
+        dueId: null,
+        quickSection: sec && VALID_QUICK_SECTIONS.includes(sec) ? sec : 'due',
+      };
+    }
+    return { tab: first, dueId: null, quickSection: 'due' };
+  }
+
+  // 2. Check query parameters (used by LINE LIFF Flex buttons: ?quick=due, ?page=register)
+  const search = new URLSearchParams(window.location.search);
+  const pageParam = search.get('page');
+  if (pageParam === 'register') {
+    return { tab: 'liff-register', dueId: null, quickSection: 'due' };
+  }
+  const quickParam = search.get('quick') as QuickSection | null;
+  if (quickParam && VALID_QUICK_SECTIONS.includes(quickParam)) {
+    return { tab: 'quick', dueId: null, quickSection: quickParam };
+  }
+
+  // Default inside LINE in-app browser -> Quick Mobile Mode
+  if (typeof navigator !== 'undefined' && navigator.userAgent.includes('Line/')) {
+    return { tab: 'quick', dueId: null, quickSection: 'due' };
+  }
+
+  return { tab: 'due', dueId: null, quickSection: 'due' };
 }
 
 export default function App() {
-  const [route, setRoute] = useState(parseHash);
+  const [route, setRoute] = useState(parseLocationRoute);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const [currentUser, setCurrentUser] = useState<UserRecord | null>(null);
@@ -73,21 +128,39 @@ export default function App() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  // LINE LIFF state
+  const [liffMode, setLiffMode] = useState<
+    'idle' | 'initializing' | 'register' | 'pending_approval' | 'ready' | 'error'
+  >(() => (isLiffLaunchUrl() ? 'initializing' : 'idle'));
+  const [liffIdToken, setLiffIdToken] = useState<string>('');
+  const [liffProfile, setLiffProfile] = useState<{ displayName: string; pictureUrl: string }>({
+    displayName: '',
+    pictureUrl: '',
+  });
+  const [liffPendingUser, setLiffPendingUser] = useState<UserRecord | null>(null);
+  const [liffError, setLiffError] = useState<string | null>(null);
+
   const [pendingMutation, setPendingMutation] = useState<PendingMutation | null>(null);
   const [mutating, setMutating] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
 
   // Sync URL hash for deep links (GitHub Pages & LINE LIFF)
   useEffect(() => {
-    const onHashChange = () => setRoute(parseHash());
+    const onHashChange = () => setRoute(parseLocationRoute());
     window.addEventListener('hashchange', onHashChange);
     return () => window.removeEventListener('hashchange', onHashChange);
   }, []);
 
-  const navigate = (tab: RouteTab, dueId?: string) => {
-    const hash = dueId ? `#/${tab}/${encodeURIComponent(dueId)}` : `#/${tab}`;
+  const navigate = (tab: RouteTab, dueId?: string, quickSection?: QuickSection) => {
+    let hash = `#/${tab}`;
+    if (tab === 'due' && dueId) hash = `#/due/${encodeURIComponent(dueId)}`;
+    if (tab === 'quick') hash = `#/quick/${quickSection || 'due'}`;
     window.location.hash = hash;
-    setRoute({ tab, dueId: dueId || null });
+    setRoute({
+      tab,
+      dueId: dueId || null,
+      quickSection: quickSection || route.quickSection || 'due',
+    });
     setMobileMenuOpen(false);
   };
 
@@ -116,12 +189,66 @@ export default function App() {
     }
   }, []);
 
+  const runLiffAutoAuth = useCallback(async () => {
+    const ctx = await initializeLiff({ autoLogin: true });
+    // Re-parse route after liff.init() because LIFF restores liff.state into window.location.search
+    const resolvedRoute = parseLocationRoute();
+    setRoute(resolvedRoute);
+
+    if (ctx.error) {
+      setLiffError(ctx.error);
+      setLiffMode('error');
+      return;
+    }
+    if (!ctx.ready || !ctx.loggedIn || !ctx.idToken) {
+      // Waiting for liff.login redirect
+      return;
+    }
+
+    setLiffIdToken(ctx.idToken);
+    setLiffProfile({ displayName: ctx.displayName, pictureUrl: ctx.pictureUrl });
+
+    try {
+      const res = await loginWithLiff(ctx.idToken);
+      if (res.status === 'ok') {
+        setLiffPendingUser(null);
+        setLiffMode('ready');
+        setCurrentUser(res.user);
+        if (resolvedRoute.tab === 'liff-register') {
+          setRoute({ tab: 'quick', dueId: null, quickSection: 'due' });
+        }
+        await refreshData();
+      } else if (res.status === 'not_linked') {
+        setLiffPendingUser(null);
+        setLiffMode('register');
+      } else if (res.status === 'pending_approval') {
+        setLiffPendingUser(res.user);
+        setLiffMode('pending_approval');
+      }
+    } catch (err) {
+      setLiffError(err instanceof Error ? err.message : String(err));
+      setLiffMode('error');
+    }
+  }, [refreshData]);
+
+  useEffect(() => {
+    if (!isLiffLaunchUrl() || getSessionToken()) return;
+    let active = true;
+    void (async () => {
+      if (active) await runLiffAutoAuth();
+    })();
+    return () => {
+      active = false;
+    };
+  }, [runLiffAutoAuth]);
+
   const handleLogin = async (email: string, password: string) => {
     setLoading(true);
     setError(null);
     try {
       const { user } = await loginWithEmailPassword(email, password);
       setCurrentUser(user);
+      setLiffMode('idle');
       await refreshData();
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -138,6 +265,7 @@ export default function App() {
     setCurrentUser(null);
     setDb(null);
     setError(null);
+    setLiffMode('idle');
   };
 
   const handleConfirmMutation = async () => {
@@ -177,6 +305,7 @@ export default function App() {
         openConsultsForDoc: 0,
         repliedConsultsForPharm: 0,
         consultBadge: 0,
+        pendingLineUsers: 0,
         reviewRules: 0,
       };
     }
@@ -248,6 +377,10 @@ export default function App() {
       ? openConsultsForDoc
       : 0;
 
+    const pendingLineUsers = isPharmacist
+      ? db.users.filter((u) => !u.active && Boolean(u.line_id)).length
+      : 0;
+
     const reviewRules = db.doseRules.filter((r) => r.needs_review).length;
     return {
       due,
@@ -259,13 +392,128 @@ export default function App() {
       openConsultsForDoc,
       repliedConsultsForPharm,
       consultBadge,
+      pendingLineUsers,
       reviewRules,
     };
   }, [db, currentUser]);
 
-  // Unauthenticated -> Email/Password Login Screen
+  // LINE LIFF Initialization / Registration / Pending Approval Gates
   if (!currentUser || !db) {
+    if (liffMode === 'initializing') {
+      return (
+        <div className="auth-shell">
+          <div className="auth-card" style={{ textAlign: 'center', maxWidth: 400 }}>
+            <div className="brand-mark" style={{ margin: '0 auto 12px', width: 48, height: 48 }}>
+              <ShieldCheck size={26} />
+            </div>
+            <h1 style={{ fontSize: '1.1rem', marginBottom: 6 }}>DUE รพ.จอมทอง</h1>
+            <p style={{ fontSize: '0.88rem', color: 'var(--text-secondary)' }}>
+              กำลังเชื่อมต่อและยืนยันตัวตนผ่านบัญชี LINE...
+            </p>
+          </div>
+        </div>
+      );
+    }
+
+    if ((liffMode === 'register' || liffMode === 'pending_approval') && liffIdToken) {
+      return (
+        <LiffRegisterView
+          idToken={liffIdToken}
+          lineDisplayName={liffProfile.displayName}
+          linePictureUrl={liffProfile.pictureUrl}
+          pendingUser={liffPendingUser}
+          onAuthenticated={async () => {
+            setLiffMode('ready');
+            setRoute((prev) =>
+              prev.tab === 'liff-register' ? { tab: 'quick', dueId: null, quickSection: 'due' } : prev
+            );
+            await refreshData();
+          }}
+          onRecheckStatus={runLiffAutoAuth}
+          onGoToStandardLogin={() => {
+            setLiffMode('idle');
+            navigate('due');
+          }}
+        />
+      );
+    }
+
+    if (liffMode === 'error' && liffError) {
+      return (
+        <div className="auth-shell">
+          <div className="auth-card" style={{ maxWidth: 440 }}>
+            <div className="alert alert-danger" role="alert">
+              <AlertCircle size={18} style={{ flexShrink: 0 }} />
+              <div>
+                <strong>เชื่อมต่อ LINE ไม่สำเร็จ:</strong> {liffError}
+              </div>
+            </div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <button type="button" className="btn btn-primary" onClick={triggerLiffLogin}>
+                ลองเข้าสู่ระบบด้วย LINE อีกครั้ง
+              </button>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  setLiffMode('idle');
+                  setLiffError(null);
+                  navigate('due');
+                }}
+              >
+                เข้าสู่ระบบด้วยอีเมลและรหัสผ่านแทน
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
     return <AuthGate loading={loading} error={error} onLogin={handleLogin} />;
+  }
+
+  // LINE Mini App Mobile Quick Mode
+  if (route.tab === 'quick') {
+    return (
+      <>
+        {error && (
+          <div
+            className="alert alert-danger"
+            role="alert"
+            style={{ margin: '8px 12px 0' }}
+          >
+            <AlertCircle size={17} style={{ flexShrink: 0 }} />
+            <div>{error}</div>
+          </div>
+        )}
+        {toast && (
+          <div
+            className="alert alert-success"
+            role="status"
+            style={{ margin: '8px 12px 0' }}
+          >
+            <ShieldCheck size={17} style={{ flexShrink: 0 }} />
+            <div>{toast}</div>
+          </div>
+        )}
+        <QuickDoctorView
+          section={route.quickSection}
+          db={db}
+          currentUser={currentUser}
+          loading={loading}
+          onChangeSection={(sec) => navigate('quick', undefined, sec)}
+          onOpenFullApp={(tab, dueId) => navigate(tab || 'due', dueId)}
+          onRefresh={refreshData}
+          onRequestMutation={setPendingMutation}
+        />
+        <ConfirmMutationModal
+          mutation={pendingMutation}
+          busy={mutating}
+          onConfirm={handleConfirmMutation}
+          onCancel={() => setPendingMutation(null)}
+        />
+      </>
+    );
   }
 
   const selectedDue =
@@ -281,6 +529,8 @@ export default function App() {
     dashboard: 'แดชบอร์ดสรุปผล DUE',
     'dose-rules': 'ตารางเกณฑ์ขนาดยา (DoseRules)',
     users: 'จัดการผู้ใช้งาน (Users)',
+    quick: 'โหมดตอบด่วน (LINE Mini App)',
+    'liff-register': 'ลงทะเบียนผู้ใช้งาน (LINE)',
   };
 
   const roleThai =
@@ -416,6 +666,9 @@ export default function App() {
                   <Users size={17} />
                   <span>จัดการผู้ใช้</span>
                 </span>
+                {badgeCounts.pendingLineUsers > 0 && (
+                  <span className="nav-badge urgent">{badgeCounts.pendingLineUsers}</span>
+                )}
               </button>
             </>
           )}
@@ -457,6 +710,15 @@ export default function App() {
           </div>
 
           <div className="topbar-actions">
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => navigate('quick', undefined, 'due')}
+              title="สลับไปหน้าจอมินิแอปสำหรับตอบด่วนบนมือถือ"
+            >
+              <ShieldCheck size={15} />
+              โหมดตอบด่วน
+            </button>
             {currentUser.role === 'pharmacist' && (
               <a
                 href={`https://docs.google.com/spreadsheets/d/${DEFAULT_SPREADSHEET_ID}/edit`}
@@ -495,6 +757,36 @@ export default function App() {
               <div>{toast}</div>
             </div>
           )}
+
+          {currentUser.role === 'pharmacist' &&
+            badgeCounts.pendingLineUsers > 0 &&
+            route.tab !== 'users' && (
+              <div
+                className="alert alert-warning"
+                role="alert"
+                style={{
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  flexWrap: 'wrap',
+                  gap: 10,
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                  <Users size={18} style={{ flexShrink: 0 }} />
+                  <span>
+                    <strong>แจ้งเตือนผู้สมัครใหม่ (LINE):</strong> มีผู้ใช้งานใหม่ลงทะเบียนผ่าน LINE รออนุมัติเปิดใช้งาน{' '}
+                    <strong>{badgeCounts.pendingLineUsers} คน</strong>
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={() => navigate('users')}
+                >
+                  ไปอนุมัติผู้ใช้งาน
+                </button>
+              </div>
+            )}
 
           {currentUser.role === 'pharmacist' &&
             badgeCounts.doseAck > 0 &&

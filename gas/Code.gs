@@ -63,28 +63,46 @@ function doGet() {
   return jsonOut_({
     ok: true,
     service: 'Chomthong Hospital DUE Backend API',
-    version: '2.3',
+    version: '2.4',
     spreadsheetId: SPREADSHEET_ID,
   });
 }
 
 /**
- * รับคำขอแบบ POST (Content-Type: text/plain เพื่อหลีกเลี่ยง CORS preflight จาก GitHub Pages)
+ * รับคำขอแบบ POST:
+ * - รองรับ LINE Messaging API Webhook (payload ที่มี array `events`)
+ * - รองรับ Web App / LIFF API (Content-Type: text/plain เพื่อหลีกเลี่ยง CORS preflight)
  */
 function doPost(e) {
   try {
     const raw = e && e.postData && e.postData.contents ? e.postData.contents : '{}';
     const body = JSON.parse(raw);
+
+    // 1. LINE Messaging API Webhook Events
+    if (body && Array.isArray(body.events)) {
+      handleLineWebhook_(body);
+      return jsonOut_({ ok: true });
+    }
+
     const action = String(body.action || '').trim();
 
     if (action === 'ping') {
-      return jsonOut_({ ok: true, service: 'Chomthong Hospital DUE Backend API', version: '2.3' });
+      return jsonOut_({ ok: true, service: 'Chomthong Hospital DUE Backend API', version: '2.4' });
     }
     if (action === 'login') {
       return jsonOut_(handleLogin_(body));
     }
     if (action === 'logout') {
       return jsonOut_(handleLogout_(body));
+    }
+    if (action === 'liffLogin') {
+      return jsonOut_(handleLiffLogin_(body));
+    }
+    if (action === 'liffRegister') {
+      return jsonOut_(handleLiffRegister_(body));
+    }
+    if (action === 'liffBind') {
+      return jsonOut_(handleLiffBind_(body));
     }
 
     // ทุก action อื่นต้องมี Session Token ที่ถูกต้อง
@@ -112,6 +130,8 @@ function doPost(e) {
         return jsonOut_(handleCreateUser_(session, body));
       case 'updateUser':
         return jsonOut_(handleUpdateUser_(session, body));
+      case 'sendTestLine':
+        return jsonOut_(handleSendTestLine_(session, body));
       default:
         return jsonOut_({ ok: false, error: 'ไม่รองรับคำสั่ง: ' + action });
     }
@@ -1027,8 +1047,1057 @@ function handleUpdateUser_(session, body) {
       newLineId,
       newActive ? 'TRUE' : 'FALSE',
     ]);
+
+    // หากเภสัชกรเพิ่งกดอนุมัติบัญชีที่ลงทะเบียนผ่าน LINE (FALSE -> TRUE) ให้แจ้งเตือนเจ้าตัวทาง LINE 1 ครั้ง
+    if (!found.active && newActive && newLineId && newLineId.indexOf('U') === 0) {
+      try {
+        sendLineApprovalNotice_({
+          user_id: found.user_id,
+          name: newName,
+          role: newRole,
+          line_id: newLineId,
+        });
+      } catch (lineErr) {
+        Logger.log('Approval LINE notice failed: ' + lineErr);
+      }
+    }
+
     return { ok: true };
   } finally {
     lock.releaseLock();
   }
 }
+
+/* ==================== LINE Messaging API, Webhook & LIFF (v2.4) ==================== */
+
+function getLineProp_(key, fallback) {
+  const val = PropertiesService.getScriptProperties().getProperty(key);
+  return val ? String(val).trim() : String(fallback || '');
+}
+
+function getLiffBaseUrl_() {
+  const liffId = getLineProp_('LINE_LIFF_ID', '2013390469-q3FwnqrF');
+  return 'https://liff.line.me/' + liffId;
+}
+
+function todayBkkGas_() {
+  return Utilities.formatDate(new Date(), 'Asia/Bangkok', 'yyyy-MM-dd');
+}
+
+function formatThaiDateGas_(isoDate) {
+  if (!isoDate) return '-';
+  const parts = String(isoDate).slice(0, 10).split('-');
+  if (parts.length !== 3) return String(isoDate);
+  const y = Number(parts[0]);
+  const m = Number(parts[1]);
+  const d = Number(parts[2]);
+  if (!y || !m || !d) return String(isoDate);
+  const months = ['ม.ค.', 'ก.พ.', 'มี.ค.', 'เม.ย.', 'พ.ค.', 'มิ.ย.', 'ก.ค.', 'ส.ค.', 'ก.ย.', 'ต.ค.', 'พ.ย.', 'ธ.ค.'];
+  return d + ' ' + months[m - 1] + ' ' + (y + 543);
+}
+
+function createSessionForUser_(userObj) {
+  const token = Utilities.getUuid().replace(/-/g, '') + Utilities.getUuid().replace(/-/g, '');
+  const publicUser = {
+    user_id: userObj.user_id,
+    email: userObj.email,
+    name: userObj.name,
+    role: userObj.role,
+    line_id: userObj.line_id,
+    active: userObj.active,
+  };
+  CacheService.getScriptCache().put(
+    sessionKey_(token),
+    JSON.stringify(publicUser),
+    SESSION_TTL_SECONDS
+  );
+  return { token: token, user: publicUser };
+}
+
+/**
+ * ตรวจสอบความถูกต้องของ LIFF ID Token กับ LINE OAuth2 Verify API
+ * ใช้ LINE_LOGIN_CHANNEL_ID จาก Script Properties เพื่อป้องกันการปลอมแปลง line_id
+ */
+function verifyLineIdToken_(idToken) {
+  const tokenStr = String(idToken || '').trim();
+  if (!tokenStr) {
+    throw new Error('ไม่พบ LINE ID Token กรุณาเปิดผ่านมินิแอปใน LINE ใหม่อีกครั้ง');
+  }
+  const channelId = getLineProp_('LINE_LOGIN_CHANNEL_ID', '2013390469');
+  const res = UrlFetchApp.fetch('https://api.line.me/oauth2/v2.1/verify', {
+    method: 'post',
+    payload: {
+      id_token: tokenStr,
+      client_id: channelId,
+    },
+    muteHttpExceptions: true,
+  });
+  const code = res.getResponseCode();
+  const data = JSON.parse(res.getContentText() || '{}');
+  if (code !== 200 || !data.sub) {
+    throw new Error(
+      'ไม่สามารถยืนยันตัวตนกับ LINE ได้ (' + (data.error_description || data.error || code) + ')'
+    );
+  }
+  return {
+    sub: String(data.sub).trim(),
+    name: String(data.name || '').trim(),
+    picture: String(data.picture || '').trim(),
+  };
+}
+
+function generateNextUserId_(role, existingUsers) {
+  var prefix = 'DOC';
+  if (role === 'nurse') prefix = 'NUR';
+  else if (role === 'pharmacist') prefix = 'PHARM';
+
+  var maxNum = 0;
+  var pattern = new RegExp('^' + prefix + '-(\\d+)$', 'i');
+  for (var i = 0; i < existingUsers.length; i++) {
+    var m = String(existingUsers[i].user_id || '').trim().match(pattern);
+    if (m) {
+      var n = parseInt(m[1], 10);
+      if (!isNaN(n) && n > maxNum) maxNum = n;
+    }
+  }
+  var next = maxNum + 1;
+  var padded = next < 10 ? '0' + next : String(next);
+  return prefix + '-' + padded;
+}
+
+/** Auto-Login ผ่าน LINE LIFF ID Token */
+function handleLiffLogin_(body) {
+  const verified = verifyLineIdToken_(body.idToken);
+  const users = readUsersInternal_();
+  const matched = users.find(function (u) {
+    return u.line_id && u.line_id === verified.sub;
+  });
+
+  if (!matched) {
+    return {
+      ok: false,
+      code: 'LINE_NOT_LINKED',
+      lineUserId: verified.sub,
+      lineDisplayName: verified.name,
+      error: 'บัญชี LINE นี้ยังไม่ได้ลงทะเบียนหรือผูกกับระบบ DUE',
+    };
+  }
+
+  const publicUser = {
+    user_id: matched.user_id,
+    email: matched.email,
+    name: matched.name,
+    role: matched.role,
+    line_id: matched.line_id,
+    active: matched.active,
+  };
+
+  if (!matched.active) {
+    return {
+      ok: false,
+      code: 'PENDING_APPROVAL',
+      user: publicUser,
+      error: 'บัญชีของท่าน (' + matched.user_id + ') อยู่ระหว่างรอเภสัชกรอนุมัติเปิดใช้งาน',
+    };
+  }
+
+  const sess = createSessionForUser_(matched);
+  return { ok: true, token: sess.token, user: sess.user };
+}
+
+/** ลงทะเบียนผู้ใช้งานใหม่ผ่าน LINE LIFF (รัน user_id อัตโนมัติ + active=FALSE รอเภสัชกรอนุมัติ) */
+function handleLiffRegister_(body) {
+  const verified = verifyLineIdToken_(body.idToken);
+  const name = String(body.name || '').trim();
+  const email = String(body.email || '').trim().toLowerCase();
+  const password = String(body.password || '').trim();
+  const role = String(body.role || 'doctor').trim();
+
+  if (!name || !email || !password) {
+    return { ok: false, error: 'กรุณากรอก ชื่อ-นามสกุล อีเมล และรหัสผ่าน ให้ครบถ้วน' };
+  }
+  if (password.length < 4) {
+    return { ok: false, error: 'กรุณาตั้งรหัสผ่านอย่างน้อย 4 ตัวอักษร' };
+  }
+  if (role !== 'doctor' && role !== 'nurse' && role !== 'pharmacist') {
+    return { ok: false, error: 'บทบาทผู้ใช้งานไม่ถูกต้อง' };
+  }
+
+  const lock = LockService.getScriptLock();
+  lock.waitLock(15000);
+  try {
+    const existing = readUsersInternal_();
+    const alreadyLine = existing.find(function (u) {
+      return u.line_id && u.line_id === verified.sub;
+    });
+    if (alreadyLine) {
+      return {
+        ok: false,
+        code: alreadyLine.active ? 'ALREADY_LINKED' : 'PENDING_APPROVAL',
+        error: 'บัญชี LINE นี้ลงทะเบียนไว้แล้วในชื่อ ' + alreadyLine.name + ' (' + alreadyLine.user_id + ')',
+      };
+    }
+    if (existing.some(function (u) { return u.email === email; })) {
+      return {
+        ok: false,
+        error: 'อีเมลนี้มีอยู่ในระบบแล้ว หากท่านมีบัญชีเดิมอยู่แล้ว กรุณาเลือกแท็บ "ผูกกับบัญชีเดิม"',
+      };
+    }
+
+    const userId = generateNextUserId_(role, existing);
+    const sheet = getSpreadsheet_().getSheetByName(TABS.USERS);
+    const nextRow = sheet.getLastRow() + 1;
+    writeRowPreservingText_(sheet, nextRow, [
+      userId,
+      email,
+      hashPassword_(password),
+      name,
+      role,
+      verified.sub,
+      'FALSE',
+    ]);
+
+    return {
+      ok: true,
+      pendingApproval: true,
+      user: {
+        user_id: userId,
+        email: email,
+        name: name,
+        role: role,
+        line_id: verified.sub,
+        active: false,
+      },
+    };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/** ผูก LINE กับบัญชีที่มีอยู่แล้วในชีต Users */
+function handleLiffBind_(body) {
+  const verified = verifyLineIdToken_(body.idToken);
+  const identifier = String(body.identifier || body.email || '').trim().toLowerCase();
+  const password = String(body.password || '');
+
+  if (!identifier || !password) {
+    return { ok: false, error: 'กรุณากรอกอีเมล (หรือรหัสผู้ใช้) และรหัสผ่านเดิม' };
+  }
+
+  const lock = LockService.getScriptLock();
+  lock.waitLock(15000);
+  try {
+    const existing = readUsersInternal_();
+    const matched = existing.find(function (u) {
+      return u.email === identifier || u.user_id.toLowerCase() === identifier;
+    });
+    if (!matched) {
+      return { ok: false, error: 'ไม่พบบัญชีผู้ใช้งานนี้ในระบบ' };
+    }
+    const check = verifyPassword_(password, matched.password);
+    if (!check.ok) {
+      return { ok: false, error: 'อีเมลหรือรหัสผ่านไม่ถูกต้อง' };
+    }
+
+    const otherBound = existing.find(function (u) {
+      return u.line_id === verified.sub && u.user_id !== matched.user_id;
+    });
+    if (otherBound) {
+      return {
+        ok: false,
+        error: 'บัญชี LINE นี้ถูกผูกไว้กับผู้ใช้งาน ' + otherBound.name + ' (' + otherBound.user_id + ') แล้ว',
+      };
+    }
+
+    const sheet = getSpreadsheet_().getSheetByName(TABS.USERS);
+    const newPass = check.needsUpgrade ? hashPassword_(password) : matched.password;
+    writeRowPreservingText_(sheet, matched.rowIndex, [
+      matched.user_id,
+      matched.email,
+      newPass,
+      matched.name,
+      matched.role,
+      verified.sub,
+      matched.active ? 'TRUE' : 'FALSE',
+    ]);
+
+    const updatedUser = {
+      user_id: matched.user_id,
+      email: matched.email,
+      name: matched.name,
+      role: matched.role,
+      line_id: verified.sub,
+      active: matched.active,
+    };
+
+    if (!matched.active) {
+      return { ok: true, pendingApproval: true, user: updatedUser };
+    }
+
+    const sess = createSessionForUser_(updatedUser);
+    return { ok: true, token: sess.token, user: sess.user };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/* ==================== LINE Messaging API Calls & Flex Builders ==================== */
+
+function lineApiPost_(endpoint, payload) {
+  const token = getLineProp_('LINE_CHANNEL_ACCESS_TOKEN', '');
+  if (!token) {
+    throw new Error('ยังไม่ได้ตั้งค่า LINE_CHANNEL_ACCESS_TOKEN ใน Script Properties');
+  }
+  const res = UrlFetchApp.fetch('https://api.line.me/v2/bot/message/' + endpoint, {
+    method: 'post',
+    contentType: 'application/json',
+    headers: {
+      Authorization: 'Bearer ' + token,
+    },
+    payload: JSON.stringify(payload),
+    muteHttpExceptions: true,
+  });
+  const code = res.getResponseCode();
+  if (code !== 200) {
+    Logger.log('LINE API ' + endpoint + ' error ' + code + ': ' + res.getContentText());
+  }
+  return { code: code, body: res.getContentText() };
+}
+
+function buildWelcomeRegisterFlex_() {
+  const registerUrl = getLiffBaseUrl_() + '?page=register';
+  return {
+    type: 'flex',
+    altText: 'ยินดีต้อนรับสู่ระบบ DUE รพ.จอมทอง กรุณาลงทะเบียนหรือผูกบัญชี LINE',
+    contents: {
+      type: 'bubble',
+      header: {
+        type: 'box',
+        layout: 'vertical',
+        backgroundColor: '#0f766e',
+        paddingAll: '16px',
+        contents: [
+          {
+            type: 'text',
+            text: 'DUE รพ.จอมทอง',
+            color: '#ffffff',
+            weight: 'bold',
+            size: 'lg',
+          },
+          {
+            type: 'text',
+            text: 'Antimicrobial Stewardship',
+            color: '#ccfbf1',
+            size: 'xs',
+            margin: 'xs',
+          },
+        ],
+      },
+      body: {
+        type: 'box',
+        layout: 'vertical',
+        spacing: 'md',
+        paddingAll: '16px',
+        contents: [
+          {
+            type: 'text',
+            text: 'ยินดีต้อนรับเข้าสู่ระบบแจ้งเตือนใบ DUE',
+            weight: 'bold',
+            size: 'md',
+            wrap: true,
+          },
+          {
+            type: 'text',
+            text: 'กรุณากดปุ่มด้านล่างเพื่อ "ลงทะเบียนผู้ใช้งานใหม่" หรือ "ผูกบัญชีเดิมที่มีอยู่แล้ว" เพื่อรับการแจ้งเตือนงานค้างประจำวันและเข้าตอบผ่านมินิแอปได้ทันที',
+            size: 'sm',
+            color: '#475569',
+            wrap: true,
+          },
+        ],
+      },
+      footer: {
+        type: 'box',
+        layout: 'vertical',
+        paddingAll: '12px',
+        contents: [
+          {
+            type: 'button',
+            style: 'primary',
+            color: '#0f766e',
+            action: {
+              type: 'uri',
+              label: 'ลงทะเบียน / ผูกบัญชี LINE',
+              uri: registerUrl,
+            },
+          },
+        ],
+      },
+    },
+  };
+}
+
+function sendLineApprovalNotice_(user) {
+  const quickUrl = getLiffBaseUrl_() + '?quick=due';
+  lineApiPost_('push', {
+    to: user.line_id,
+    messages: [
+      {
+        type: 'flex',
+        altText: 'บัญชี DUE รพ.จอมทอง ของท่านได้รับการอนุมัติแล้ว',
+        contents: {
+          type: 'bubble',
+          header: {
+            type: 'box',
+            layout: 'vertical',
+            backgroundColor: '#15803d',
+            paddingAll: '14px',
+            contents: [
+              {
+                type: 'text',
+                text: 'อนุมัติบัญชีผู้ใช้งานแล้ว',
+                color: '#ffffff',
+                weight: 'bold',
+                size: 'md',
+              },
+            ],
+          },
+          body: {
+            type: 'box',
+            layout: 'vertical',
+            spacing: 'sm',
+            paddingAll: '16px',
+            contents: [
+              {
+                type: 'text',
+                text: 'เรียน ' + user.name + ' (' + user.user_id + ')',
+                weight: 'bold',
+                size: 'sm',
+                wrap: true,
+              },
+              {
+                type: 'text',
+                text: 'เภสัชกรได้เปิดใช้งานบัญชีระบบ DUE รพ.จอมทอง ของท่านเรียบร้อยแล้ว ท่านสามารถกดเข้ามินิแอปหรือพิมพ์ "เช็คงาน" ได้ทันทีครับ',
+                size: 'sm',
+                color: '#475569',
+                wrap: true,
+              },
+            ],
+          },
+          footer: {
+            type: 'box',
+            layout: 'vertical',
+            paddingAll: '12px',
+            contents: [
+              {
+                type: 'button',
+                style: 'primary',
+                color: '#0f766e',
+                action: {
+                  type: 'uri',
+                  label: 'เปิดมินิแอป DUE',
+                  uri: quickUrl,
+                },
+              },
+            ],
+          },
+        },
+      },
+    ],
+  });
+}
+
+function loadNotificationDataset_() {
+  const dues = readTabDisplayValues_(TABS.DUE).slice(1);
+  const deEscalates = readTabDisplayValues_(TABS.DEESCALATE).slice(1);
+  const continuations = readTabDisplayValues_(TABS.CONTINUATION).slice(1);
+  const consults = readTabDisplayValues_(TABS.CONSULTS).slice(1);
+  const dueById = {};
+  for (var i = 0; i < dues.length; i++) {
+    var id = String(dues[i][0] || '').trim();
+    if (id) dueById[id] = dues[i];
+  }
+  return {
+    dues: dues,
+    deEscalates: deEscalates,
+    continuations: continuations,
+    consults: consults,
+    dueById: dueById,
+    today: todayBkkGas_(),
+  };
+}
+
+function computePendingSummaryForUser_(user, dataset) {
+  const isDocLike = user.role === 'doctor' || user.role === 'approver';
+  const isApprover = user.role === 'approver';
+  const isPharmacist = user.role === 'pharmacist';
+  const today = dataset.today;
+
+  var dueCount = 0;
+  var dueOverdueCount = 0;
+  for (var i = 0; i < dataset.dues.length; i++) {
+    var d = dataset.dues[i];
+    var fillStatus = String(d[42] || 'pending').trim();
+    if (fillStatus === 'deleted') continue;
+    var docId = String(d[6] || '').trim();
+    if (isDocLike && docId !== user.user_id) continue;
+    if (fillStatus === 'pending' || fillStatus === 'draft') {
+      dueCount++;
+      var dueDate = String(d[7] || '').trim();
+      if (dueDate && today > dueDate) {
+        dueOverdueCount++;
+      }
+    }
+  }
+
+  var deescCount = 0;
+  for (var j = 0; j < dataset.deEscalates.length; j++) {
+    var de = dataset.deEscalates[j];
+    var deStatus = String(de[10] || '').trim();
+    if (deStatus !== 'pending' && deStatus !== 'draft') continue;
+    var pDue = dataset.dueById[String(de[1] || '').trim()];
+    if (!pDue || String(pDue[42] || '').trim() === 'deleted') continue;
+    if (isDocLike && String(pDue[6] || '').trim() !== user.user_id) continue;
+    deescCount++;
+  }
+
+  var contCount = 0;
+  var approvalCount = 0;
+  for (var k = 0; k < dataset.continuations.length; k++) {
+    var ct = dataset.continuations[k];
+    var ctStatus = String(ct[8] || '').trim();
+    var pDueCt = dataset.dueById[String(ct[1] || '').trim()];
+    if (!pDueCt || String(pDueCt[42] || '').trim() === 'deleted') continue;
+    if (ctStatus === 'pending_approval') {
+      if (isApprover || isPharmacist) {
+        approvalCount++;
+      }
+      continue;
+    }
+    if (ctStatus !== 'pending' && ctStatus !== 'draft') continue;
+    if (isDocLike && String(pDueCt[6] || '').trim() !== user.user_id) continue;
+    contCount++;
+  }
+
+  var consultCount = 0;
+  for (var m = 0; m < dataset.consults.length; m++) {
+    var cs = dataset.consults[m];
+    var csStatus = String(cs[6] || '').trim();
+    var pDueCs = dataset.dueById[String(cs[1] || '').trim()];
+    if (pDueCs && String(pDueCs[42] || '').trim() === 'deleted') continue;
+    if (isDocLike) {
+      var targetDoc = String(cs[4] || '').trim();
+      var ownerDoc = pDueCs ? String(pDueCs[6] || '').trim() : '';
+      if (csStatus === 'open' && (targetDoc === user.user_id || ownerDoc === user.user_id)) {
+        consultCount++;
+      }
+    } else if (isPharmacist && csStatus === 'replied') {
+      consultCount++;
+    }
+  }
+
+  return {
+    dueCount: dueCount,
+    dueOverdueCount: dueOverdueCount,
+    deescCount: deescCount,
+    contCount: contCount,
+    consultCount: consultCount,
+    approvalCount: approvalCount,
+    total: dueCount + deescCount + contCount + consultCount + approvalCount,
+  };
+}
+
+function makeFlexSummaryRow_(label, valueText, highlightColor, subText) {
+  var rowContents = [
+    {
+      type: 'box',
+      layout: 'baseline',
+      spacing: 'sm',
+      contents: [
+        {
+          type: 'text',
+          text: label,
+          size: 'sm',
+          color: '#334155',
+          flex: 5,
+          wrap: true,
+        },
+        {
+          type: 'text',
+          text: valueText,
+          size: 'sm',
+          weight: 'bold',
+          color: highlightColor || '#0f172a',
+          align: 'end',
+          flex: 3,
+        },
+      ],
+    },
+  ];
+  if (subText) {
+    rowContents.push({
+      type: 'text',
+      text: subText,
+      size: 'xs',
+      color: '#dc2626',
+      weight: 'bold',
+      margin: 'xs',
+    });
+  }
+  return {
+    type: 'box',
+    layout: 'vertical',
+    paddingAll: '8px',
+    backgroundColor: '#f8fafc',
+    cornerRadius: '8px',
+    contents: rowContents,
+  };
+}
+
+function buildDailyPendingFlex_(user, summary, todayStr) {
+  const liffBase = getLiffBaseUrl_();
+  const thaiDate = formatThaiDateGas_(todayStr);
+  const isApprover = user.role === 'approver';
+  const isPharmacist = user.role === 'pharmacist';
+
+  var altParts = [];
+  if (summary.dueCount > 0) {
+    altParts.push(
+      'DUE ' + summary.dueCount + ' ใบ' + (summary.dueOverdueCount > 0 ? '(เกินกำหนด ' + summary.dueOverdueCount + ')' : '')
+    );
+  }
+  if (summary.deescCount > 0) altParts.push('De-escalate ' + summary.deescCount + ' ใบ');
+  if (summary.contCount > 0) altParts.push('ขอใช้ยาต่อ ' + summary.contCount + ' ใบ');
+  if (summary.consultCount > 0) altParts.push('Consult ' + summary.consultCount + ' รายการ');
+  if (summary.approvalCount > 0) altParts.push('รออนุมัติ ' + summary.approvalCount + ' ใบ');
+  const altText = 'DUE รพ.จอมทอง (' + thaiDate + '): ' + (altParts.join(' | ') || 'ไม่มีรายการค้าง');
+
+  var bodyItems = [
+    makeFlexSummaryRow_(
+      'ใบ DUE หลัก (pending / draft)',
+      'จำนวน ' + summary.dueCount + ' ใบ',
+      summary.dueOverdueCount > 0 ? '#dc2626' : summary.dueCount > 0 ? '#0f766e' : '#64748b',
+      summary.dueOverdueCount > 0 ? 'เกินกำหนด ' + summary.dueOverdueCount + ' ใบ' : ''
+    ),
+    makeFlexSummaryRow_(
+      'ใบ De-escalate (pending / draft)',
+      'จำนวน ' + summary.deescCount + ' ใบ',
+      summary.deescCount > 0 ? '#d97706' : '#64748b',
+      ''
+    ),
+    makeFlexSummaryRow_(
+      'ใบขอใช้ยาต่อเนื่อง (pending / draft)',
+      'จำนวน ' + summary.contCount + ' ใบ',
+      summary.contCount > 0 ? '#2563eb' : '#64748b',
+      ''
+    ),
+    makeFlexSummaryRow_(
+      isPharmacist ? 'Consult (แพทย์ตอบกลับแล้ว)' : 'Consult เภสัชกร (รอแพทย์ตอบ)',
+      'จำนวน ' + summary.consultCount + ' รายการ',
+      summary.consultCount > 0 ? '#7c3aed' : '#64748b',
+      ''
+    ),
+  ];
+
+  if (isApprover || summary.approvalCount > 0) {
+    bodyItems.push(
+      makeFlexSummaryRow_(
+        'ใบขอใช้ยาต่อเนื่อง (รออนุมัติ)',
+        'จำนวน ' + summary.approvalCount + ' ใบ',
+        summary.approvalCount > 0 ? '#dc2626' : '#64748b',
+        ''
+      )
+    );
+  }
+
+  // ปุ่มเข้ามินิแอปแยกตามหัวข้อที่มีงานค้างจริง
+  var actionButtons = [];
+  if (summary.dueCount > 0) {
+    actionButtons.push({
+      type: 'button',
+      style: 'primary',
+      height: 'sm',
+      color: summary.dueOverdueCount > 0 ? '#dc2626' : '#0f766e',
+      action: {
+        type: 'uri',
+        label: 'ตอบใบ DUE หลัก (' + summary.dueCount + ' ใบ)',
+        uri: liffBase + '?quick=due',
+      },
+    });
+  }
+  if (summary.deescCount > 0) {
+    actionButtons.push({
+      type: 'button',
+      style: 'primary',
+      height: 'sm',
+      color: '#d97706',
+      action: {
+        type: 'uri',
+        label: 'ตอบใบ De-escalate (' + summary.deescCount + ' ใบ)',
+        uri: liffBase + '?quick=de-escalate',
+      },
+    });
+  }
+  if (summary.contCount > 0) {
+    actionButtons.push({
+      type: 'button',
+      style: 'primary',
+      height: 'sm',
+      color: '#2563eb',
+      action: {
+        type: 'uri',
+        label: 'ตอบใบขอใช้ยาต่อเนื่อง (' + summary.contCount + ' ใบ)',
+        uri: liffBase + '?quick=continuation',
+      },
+    });
+  }
+  if (summary.consultCount > 0) {
+    actionButtons.push({
+      type: 'button',
+      style: 'primary',
+      height: 'sm',
+      color: '#7c3aed',
+      action: {
+        type: 'uri',
+        label: isPharmacist
+          ? 'ดูคำตอบ Consult (' + summary.consultCount + ')'
+          : 'ตอบ Consult เภสัชกร (' + summary.consultCount + ')',
+        uri: liffBase + '?quick=consults',
+      },
+    });
+  }
+  if (summary.approvalCount > 0) {
+    actionButtons.push({
+      type: 'button',
+      style: 'primary',
+      height: 'sm',
+      color: '#b91c1c',
+      action: {
+        type: 'uri',
+        label: 'อนุมัติใบขอใช้ยาต่อ (' + summary.approvalCount + ' ใบ)',
+        uri: liffBase + '?quick=approvals',
+      },
+    });
+  }
+
+  if (actionButtons.length === 0) {
+    actionButtons.push({
+      type: 'button',
+      style: 'secondary',
+      height: 'sm',
+      action: {
+        type: 'uri',
+        label: 'เปิดมินิแอป DUE',
+        uri: liffBase + '?quick=due',
+      },
+    });
+  }
+
+  return {
+    type: 'flex',
+    altText: altText,
+    contents: {
+      type: 'bubble',
+      header: {
+        type: 'box',
+        layout: 'vertical',
+        backgroundColor: '#0f766e',
+        paddingAll: '14px',
+        contents: [
+          {
+            type: 'text',
+            text: 'DUE รพ.จอมทอง • งานค้างประจำวัน',
+            color: '#ffffff',
+            weight: 'bold',
+            size: 'md',
+          },
+          {
+            type: 'text',
+            text: user.name + ' • ' + thaiDate,
+            color: '#ccfbf1',
+            size: 'xs',
+            margin: 'xs',
+            wrap: true,
+          },
+        ],
+      },
+      body: {
+        type: 'box',
+        layout: 'vertical',
+        spacing: 'sm',
+        paddingAll: '14px',
+        contents: bodyItems,
+      },
+      footer: {
+        type: 'box',
+        layout: 'vertical',
+        spacing: 'sm',
+        paddingAll: '12px',
+        contents: actionButtons,
+      },
+    },
+  };
+}
+
+function handleLineWebhook_(body) {
+  const events = body.events || [];
+  if (events.length === 0) return;
+
+  const users = readUsersInternal_();
+  var dataset = null;
+
+  for (var i = 0; i < events.length; i++) {
+    var ev = events[i];
+    if (!ev || !ev.replyToken) continue;
+    var lineUserId = ev.source && ev.source.userId ? String(ev.source.userId).trim() : '';
+    if (!lineUserId) continue;
+
+    var matchedUser = users.find(function (u) {
+      return u.line_id && u.line_id === lineUserId;
+    });
+
+    if (ev.type === 'follow') {
+      if (!matchedUser) {
+        lineApiPost_('reply', {
+          replyToken: ev.replyToken,
+          messages: [buildWelcomeRegisterFlex_()],
+        });
+      } else if (!matchedUser.active) {
+        lineApiPost_('reply', {
+          replyToken: ev.replyToken,
+          messages: [
+            {
+              type: 'text',
+              text:
+                'บัญชีของท่าน ' +
+                matchedUser.name +
+                ' (' +
+                matchedUser.user_id +
+                ') อยู่ระหว่างรอเภสัชกรอนุมัติเปิดใช้งานครับ',
+            },
+          ],
+        });
+      } else {
+        if (!dataset) dataset = loadNotificationDataset_();
+        var followSum = computePendingSummaryForUser_(matchedUser, dataset);
+        lineApiPost_('reply', {
+          replyToken: ev.replyToken,
+          messages: [buildDailyPendingFlex_(matchedUser, followSum, dataset.today)],
+        });
+      }
+      continue;
+    }
+
+    if (ev.type === 'message' && ev.message && ev.message.type === 'text') {
+      var text = String(ev.message.text || '').trim().toLowerCase();
+
+      if (!matchedUser) {
+        lineApiPost_('reply', {
+          replyToken: ev.replyToken,
+          messages: [buildWelcomeRegisterFlex_()],
+        });
+        continue;
+      }
+
+      if (!matchedUser.active) {
+        lineApiPost_('reply', {
+          replyToken: ev.replyToken,
+          messages: [
+            {
+              type: 'text',
+              text:
+                'บัญชีของท่าน ' +
+                matchedUser.name +
+                ' (' +
+                matchedUser.user_id +
+                ') อยู่ระหว่างรอเภสัชกรอนุมัติเปิดใช้งานครับ กรุณาติดต่อห้องยา รพ.จอมทอง',
+            },
+          ],
+        });
+        continue;
+      }
+
+      var isCheckCmd =
+        text.indexOf('เช็ค') !== -1 ||
+        text.indexOf('เช็ก') !== -1 ||
+        text.indexOf('งาน') !== -1 ||
+        text.indexOf('ค้าง') !== -1 ||
+        text.indexOf('pending') !== -1 ||
+        text.indexOf('due') !== -1 ||
+        text.indexOf('สรุป') !== -1 ||
+        text.indexOf('เมนู') !== -1 ||
+        text === 'menu' ||
+        text === 'check';
+
+      if (isCheckCmd) {
+        if (!dataset) dataset = loadNotificationDataset_();
+        var sum = computePendingSummaryForUser_(matchedUser, dataset);
+        if (sum.total === 0) {
+          lineApiPost_('reply', {
+            replyToken: ev.replyToken,
+            messages: [
+              {
+                type: 'text',
+                text:
+                  'สวัสดีครับ ' +
+                  matchedUser.name +
+                  '\nวันนี้ไม่มีรายการ DUE / De-escalate / ขอใช้ยาต่อเนื่อง / Consult ค้างครับ',
+              },
+            ],
+          });
+        } else {
+          lineApiPost_('reply', {
+            replyToken: ev.replyToken,
+            messages: [buildDailyPendingFlex_(matchedUser, sum, dataset.today)],
+          });
+        }
+      } else {
+        lineApiPost_('reply', {
+          replyToken: ev.replyToken,
+          messages: [
+            {
+              type: 'text',
+              text:
+                'สวัสดีครับ ' +
+                matchedUser.name +
+                ' (' +
+                matchedUser.user_id +
+                ')\nพิมพ์ "เช็คงาน" เพื่อดูรายการใบ DUE ค้างล่าสุดได้ตลอดเวลาครับ (ฟรี ไม่เสียโควตา)',
+            },
+          ],
+        });
+      }
+    }
+  }
+}
+
+/** ให้เภสัชกรกดทดสอบส่ง LINE Push จากหน้าจัดการผู้ใช้ (ส่งเฉพาะผู้ใช้ที่ระบุ 1 คน) */
+function handleSendTestLine_(session, body) {
+  if (session.role !== 'pharmacist') {
+    throw new Error('เฉพาะเภสัชกรเท่านั้นที่สามารถทดสอบส่ง LINE ได้');
+  }
+  const targetUserId = String(body.user_id || '').trim();
+  const users = readUsersInternal_();
+  const target = users.find(function (u) {
+    return u.user_id === targetUserId;
+  });
+  if (!target) {
+    return { ok: false, error: 'ไม่พบผู้ใช้งาน ' + targetUserId };
+  }
+  if (!target.line_id || target.line_id.indexOf('U') !== 0) {
+    return { ok: false, error: 'ผู้ใช้งาน ' + target.name + ' ยังไม่ได้ผูกบัญชี LINE' };
+  }
+  const dataset = loadNotificationDataset_();
+  const summary = computePendingSummaryForUser_(target, dataset);
+  const flex = buildDailyPendingFlex_(target, summary, dataset.today);
+  const res = lineApiPost_('push', {
+    to: target.line_id,
+    messages: [flex],
+  });
+  if (res.code !== 200) {
+    return { ok: false, error: 'ส่ง LINE ไม่สำเร็จ (HTTP ' + res.code + '): ' + res.body };
+  }
+  return { ok: true, sentTo: target.name, totalPending: summary.total };
+}
+
+/**
+ * ฟังก์ชันหลักสำหรับ Time-driven Trigger ส่งแจ้งเตือนประจำวันเวลา 10:00 น. ทุกวัน
+ * ส่ง 1 ข้อความต่อแพทย์ 1 ท่าน เฉพาะแพทย์ที่มี line_id และมีงานค้าง >= 1 รายการ
+ */
+function sendDailyLineNotifications() {
+  const users = readUsersInternal_();
+  const dataset = loadNotificationDataset_();
+  var sentCount = 0;
+  var skippedNoWork = 0;
+  var skippedNoLine = 0;
+
+  for (var i = 0; i < users.length; i++) {
+    var u = users[i];
+    if (!u.active) continue;
+    if (u.role !== 'doctor' && u.role !== 'approver') continue;
+    if (!u.line_id || u.line_id.indexOf('U') !== 0) {
+      skippedNoLine++;
+      continue;
+    }
+
+    var summary = computePendingSummaryForUser_(u, dataset);
+    if (summary.total === 0) {
+      skippedNoWork++;
+      continue;
+    }
+
+    var flex = buildDailyPendingFlex_(u, summary, dataset.today);
+    var res = lineApiPost_('push', {
+      to: u.line_id,
+      messages: [flex],
+    });
+    if (res.code === 200) {
+      sentCount++;
+    }
+  }
+
+  Logger.log(
+    '[Daily LINE 10:00] date=' +
+      dataset.today +
+      ' sent=' +
+      sentCount +
+      ' skippedNoWork=' +
+      skippedNoWork +
+      ' skippedNoLine=' +
+      skippedNoLine
+  );
+}
+
+/**
+ * รันฟังก์ชันนี้ 1 ครั้งใน Apps Script Editor เพื่อตั้งเวลาแจ้งเตือนอัตโนมัติ 10:00 น. ทุกวัน (Asia/Bangkok)
+ */
+function setupDailyLineTrigger() {
+  const triggers = ScriptApp.getProjectTriggers();
+  for (var i = 0; i < triggers.length; i++) {
+    if (triggers[i].getHandlerFunction() === 'sendDailyLineNotifications') {
+      ScriptApp.deleteTrigger(triggers[i]);
+    }
+  }
+  ScriptApp.newTrigger('sendDailyLineNotifications')
+    .timeBased()
+    .inTimezone('Asia/Bangkok')
+    .everyDays(1)
+    .atHour(10)
+    .nearMinute(0)
+    .create();
+  Logger.log('ติดตั้ง Trigger sendDailyLineNotifications เวลา 10:00 น. ทุกวัน (Asia/Bangkok) เรียบร้อยแล้ว');
+}
+
+/**
+ * ทดสอบจำลองสรุปงานค้างของแพทย์ทุกคน (Dry-run ไม่ส่งข้อความจริง ไม่เสียโควตา LINE)
+ */
+function testDailyLineSummary() {
+  const users = readUsersInternal_();
+  const dataset = loadNotificationDataset_();
+  for (var i = 0; i < users.length; i++) {
+    var u = users[i];
+    if (!u.active || (u.role !== 'doctor' && u.role !== 'approver')) continue;
+    var sum = computePendingSummaryForUser_(u, dataset);
+    Logger.log(
+      u.user_id +
+        ' (' +
+        u.name +
+        ') line=' +
+        (u.line_id ? 'YES' : 'NO') +
+        ' | DUE=' +
+        sum.dueCount +
+        '(overdue=' +
+        sum.dueOverdueCount +
+        ') DE=' +
+        sum.deescCount +
+        ' CONT=' +
+        sum.contCount +
+        ' CNS=' +
+        sum.consultCount +
+        ' APPR=' +
+        sum.approvalCount +
+        ' TOTAL=' +
+        sum.total
+    );
+  }
+}
+
