@@ -5,6 +5,7 @@ export type SubFormStatus = 'pending' | 'draft' | 'filled' | 'not_needed' | 'del
 export type EvalStatus = 'pending' | 'evaluated';
 export type EvalResult = '' | 'เหมาะสม' | 'ไม่เหมาะสม' | 'ประเมินไม่ได้';
 export type DoseStatus = '' | 'เหมาะสม' | 'สูงไป' | 'ต่ำไป';
+export type DoseDecision = '' | 'confirm_initial' | 'adjusted';
 export type DialysisType = 'none' | 'HD' | 'CAPD' | 'CRRT';
 export type IndicationType = 'empirical' | 'specific' | 'alternative' | 'second-line';
 export type DoseUnit = 'mg' | 'g';
@@ -319,6 +320,17 @@ export interface DueRecord {
   filled_at: string;
   updated_by: string;
   updated_at: string;
+  initial_dose_value: string;
+  initial_dose_unit: DoseUnit;
+  initial_route: DrugRoute;
+  initial_interval: string;
+  initial_loading_dose: string;
+  initial_daily_dose_mg: string;
+  initial_dose_status: DoseStatus;
+  dose_decision: DoseDecision;
+  dose_decision_note: string;
+  dose_ack_by: string;
+  dose_ack_at: string;
 }
 
 // Hospital antimicrobials from AMASS dictionary_for_drug_data.xlsx (Chomthong Hospital)

@@ -2,6 +2,7 @@ import {
   AlertCircle,
   AlertTriangle,
   ArrowLeft,
+  Bell,
   CheckCircle2,
   FlaskConical,
   Plus,
@@ -29,6 +30,7 @@ import type {
   DatabaseSnapshot,
   DeEscalateRecord,
   DialysisType,
+  DoseDecision,
   DoseUnit,
   DrugName,
   DrugRoute,
@@ -50,20 +52,43 @@ import {
 } from '../services/sheetsDb';
 import {
   addDays,
+  computeDailyDoseMg,
   computeDaysOfUse,
   defaultEvalDoseFromStatus,
   defaultEvalIndication,
   evaluateDoseAgainstRules,
   findSubFormsToCancelOnStop,
+  formatRegimenSummary,
   formatThaiDate,
   generateDueId,
   generateNextId,
+  hasInitialDose,
+  isDoseModifiedFromInitial,
   isFilledLate,
   isOverdue,
   nowBkkIso,
   supportsDeEscalate,
   todayBkk,
 } from '../utils/clinical';
+
+interface InitialDoseDraft {
+  dose_value: string;
+  dose_unit: DoseUnit;
+  route: DrugRoute;
+  interval: string;
+  loading_dose: string;
+}
+
+function makeDefaultDoseDraft(drugName: DrugName): InitialDoseDraft {
+  const def = DRUG_LIST.find((d) => d.name === drugName);
+  return {
+    dose_value: '',
+    dose_unit: def?.defaultUnit || 'mg',
+    route: 'IV',
+    interval: '',
+    loading_dose: '',
+  };
+}
 
 interface OrganismEntryDraft {
   uid: string;
@@ -180,8 +205,10 @@ export function DueDetailForm({
   // Add another drug in same Visit modal (Pharmacist)
   const [showAddVisitModal, setShowAddVisitModal] = useState(false);
   const [addVisitDrugs, setAddVisitDrugs] = useState<DrugName[]>([]);
+  const [addVisitDoses, setAddVisitDoses] = useState<Partial<Record<DrugName, InitialDoseDraft>>>({});
   const [addVisitOrderDate, setAddVisitOrderDate] = useState(todayBkk());
   const [addVisitStartDate, setAddVisitStartDate] = useState(todayBkk());
+  const [addVisitError, setAddVisitError] = useState('');
 
   // Culture entry state (Pharmacist — supports multiple organisms, each with S / R drugs)
   const [specimenType, setSpecimenType] = useState<string>('Blood (H/C)');
@@ -259,11 +286,67 @@ export function DueDetailForm({
     return Array.from(cats);
   }, [db.doseRules, form.drug, form.age_year]);
 
-  // Live dose evaluation preview
+  // Live dose evaluation preview (active/final dose)
   const doseEval = useMemo(
     () => evaluateDoseAgainstRules(form, db.doseRules, db.indicationOptions),
     [form, db.doseRules, db.indicationOptions]
   );
+
+  // Initial ordered dose evaluation (when pharmacist pre-entered ordered dose at creation)
+  const initialDosePresent = hasInitialDose(form);
+  const initialDoseEval = useMemo(() => {
+    if (!initialDosePresent) return null;
+    return evaluateDoseAgainstRules(
+      {
+        ...form,
+        dose_value: form.initial_dose_value,
+        dose_unit: form.initial_dose_unit,
+        route: form.initial_route,
+        interval: form.initial_interval,
+        loading_dose: form.initial_loading_dose,
+      },
+      db.doseRules,
+      db.indicationOptions
+    );
+  }, [initialDosePresent, form, db.doseRules, db.indicationOptions]);
+
+  const doseModifiedFromInitial = isDoseModifiedFromInitial(form);
+
+  const handleDoseFieldChange = (
+    patch: Partial<Pick<DueRecord, 'dose_value' | 'dose_unit' | 'route' | 'interval' | 'loading_dose'>>
+  ) => {
+    setForm((prev) => {
+      const next: DueRecord = { ...prev, ...patch };
+      if (hasInitialDose(next)) {
+        if (isDoseModifiedFromInitial(next)) {
+          next.dose_decision = 'adjusted';
+        } else if (next.dose_decision === 'adjusted') {
+          next.dose_decision = 'confirm_initial';
+        }
+      }
+      return next;
+    });
+  };
+
+  const handleSelectDoseDecision = (decision: Exclude<DoseDecision, ''>) => {
+    setForm((prev) => {
+      if (decision === 'confirm_initial' && hasInitialDose(prev)) {
+        return {
+          ...prev,
+          dose_decision: 'confirm_initial',
+          dose_value: prev.initial_dose_value,
+          dose_unit: prev.initial_dose_unit,
+          route: prev.initial_route,
+          interval: prev.initial_interval,
+          loading_dose: prev.initial_loading_dose,
+        };
+      }
+      return {
+        ...prev,
+        dose_decision: decision,
+      };
+    });
+  };
 
   const liveDaysOfUse = useMemo(
     () => computeDaysOfUse(form.start_date || form.order_date, form.stop_date),
@@ -390,6 +473,38 @@ export function DueDetailForm({
   const handleSaveClinical = (submitMode: 'draft' | 'filled') => {
     setValidationError('');
 
+    let resolvedDecision: DoseDecision = form.dose_decision;
+    if (initialDosePresent) {
+      if (doseModifiedFromInitial) {
+        resolvedDecision = 'adjusted';
+      } else if (form.dose_decision === 'confirm_initial') {
+        resolvedDecision = 'confirm_initial';
+      } else if (
+        submitMode === 'filled' &&
+        initialDoseEval &&
+        (initialDoseEval.doseStatus === 'สูงไป' || initialDoseEval.doseStatus === 'ต่ำไป')
+      ) {
+        if (form.dose_decision === 'adjusted') {
+          setValidationError(
+            'ท่านเลือก "ปรับเปลี่ยนขนาดยา" กรุณาแก้ไขขนาดยา/ความถี่ด้านล่างให้ต่างจากขนาดเดิม หรือเลือก "ยืนยันใช้ขนาดยาเดิม"'
+          );
+          return;
+        }
+        setValidationError(
+          `ขนาดยาเดิมตามออเดอร์คำนวณได้ว่า "${initialDoseEval.doseStatus}" กรุณาเลือกว่าจะ "ยืนยันใช้ขนาดยาเดิม" หรือ "ปรับเปลี่ยนขนาดยา" ก่อนส่งใบ DUE`
+        );
+        return;
+      } else if (submitMode === 'filled') {
+        if (form.dose_decision === 'adjusted') {
+          setValidationError(
+            'ท่านเลือก "ปรับเปลี่ยนขนาดยา" กรุณาแก้ไขขนาดยา/ความถี่ด้านล่างให้ต่างจากขนาดเดิม หรือเลือก "ยืนยันใช้ขนาดยาเดิม"'
+          );
+          return;
+        }
+        resolvedDecision = 'confirm_initial';
+      }
+    }
+
     if (submitMode === 'filled') {
       const missing: string[] = [];
       if (!form.age_year.trim()) missing.push('อายุ (ปี)');
@@ -418,6 +533,15 @@ export function DueDetailForm({
       form.eval_dose ||
       (submitMode === 'filled' ? defaultEvalDoseFromStatus(doseEval.doseStatus) : '');
 
+    // If doctor modified dose or decision compared to saved record, clear old pharmacist acknowledgement so pharmacist gets notified again
+    const doseOrDecisionChanged =
+      form.dose_value !== due.dose_value ||
+      form.dose_unit !== due.dose_unit ||
+      form.route !== due.route ||
+      form.interval !== due.interval ||
+      form.loading_dose !== due.loading_dose ||
+      resolvedDecision !== due.dose_decision;
+
     const updatedDue: DueRecord = {
       ...form,
       daily_dose_mg: doseEval.dailyDoseMg !== null ? String(doseEval.dailyDoseMg) : '',
@@ -431,6 +555,18 @@ export function DueDetailForm({
       filled_at: submitMode === 'filled' ? (form.filled_at || now) : form.filled_at,
       updated_by: currentUser.user_id,
       updated_at: now,
+      initial_daily_dose_mg:
+        initialDosePresent && initialDoseEval?.dailyDoseMg !== null && initialDoseEval?.dailyDoseMg !== undefined
+          ? String(initialDoseEval.dailyDoseMg)
+          : form.initial_daily_dose_mg,
+      initial_dose_status:
+        initialDosePresent && initialDoseEval?.doseStatus
+          ? initialDoseEval.doseStatus
+          : form.initial_dose_status,
+      dose_decision: resolvedDecision,
+      dose_decision_note: (form.dose_decision_note || '').trim(),
+      dose_ack_by: doseOrDecisionChanged ? '' : form.dose_ack_by,
+      dose_ack_at: doseOrDecisionChanged ? '' : form.dose_ack_at,
     };
 
     // Auto-create DeEscalate form when Empirical is submitted and drug supports it
@@ -468,6 +604,23 @@ export function DueDetailForm({
       };
     }
 
+    const initSummary = initialDosePresent
+      ? formatRegimenSummary(
+          form.initial_dose_value,
+          form.initial_dose_unit,
+          form.initial_route,
+          form.initial_interval,
+          form.initial_loading_dose
+        )
+      : '';
+    const finalSummary = formatRegimenSummary(
+      form.dose_value,
+      form.dose_unit,
+      form.route,
+      form.interval,
+      form.loading_dose
+    );
+
     onRequestMutation({
       title: submitMode === 'filled' ? 'ยืนยันส่งใบ DUE' : 'ยืนยันบันทึกร่างใบ DUE',
       actionDescription:
@@ -477,6 +630,15 @@ export function DueDetailForm({
       targetSheet: newDeEsc ? `DUE (${due.due_id}), DeEscalate` : `DUE (${due.due_id})`,
       affectedCount: newDeEsc ? 2 : 1,
       detailLines: [
+        ...(initialDosePresent && resolvedDecision === 'adjusted'
+          ? [
+              `แพทย์ปรับเปลี่ยนขนาดยา: เดิม ${initSummary} → ใหม่ ${finalSummary} (ระบบจะแจ้งเตือนเภสัชกร)`,
+            ]
+          : initialDosePresent && resolvedDecision === 'confirm_initial'
+          ? [
+              `แพทย์ยืนยันใช้ขนาดยาเดิม: ${initSummary} (${doseEval.doseStatus || 'รอตรวจสอบ'})`,
+            ]
+          : []),
         ...(doseEval.dailyDoseMg !== null
           ? [`ขนาดยาต่อวัน: ${doseEval.dailyDoseMg.toLocaleString()} mg/day (${doseEval.doseStatus || 'รอตรวจสอบ'})`]
           : []),
@@ -491,6 +653,46 @@ export function DueDetailForm({
         if (newDeEsc) {
           await appendSheetRows('DeEscalate', [serializeDeEscalate(newDeEsc)]);
         }
+      },
+    });
+  };
+
+  const handleAcknowledgeDose = () => {
+    const now = nowBkkIso();
+    const updatedDue: DueRecord = {
+      ...due,
+      dose_ack_by: currentUser.user_id,
+      dose_ack_at: now,
+      updated_by: currentUser.user_id,
+      updated_at: now,
+    };
+    const initSummary = formatRegimenSummary(
+      due.initial_dose_value,
+      due.initial_dose_unit,
+      due.initial_route,
+      due.initial_interval,
+      due.initial_loading_dose
+    );
+    const finalSummary = formatRegimenSummary(
+      due.dose_value,
+      due.dose_unit,
+      due.route,
+      due.interval,
+      due.loading_dose
+    );
+    onRequestMutation({
+      title: 'ยืนยันรับทราบการปรับ / ยืนยันขนาดยา (เภสัชกร)',
+      actionDescription: `เภสัชกร (${currentUser.name}) รับทราบคำสั่งขนาดยาใบ DUE ${due.due_id} (${due.drug} — HN ${due.hn}) เพื่อนำไปปรับจ่ายยาเรียบร้อยแล้ว`,
+      targetSheet: `DUE (${due.due_id})`,
+      affectedCount: 1,
+      detailLines: [
+        due.dose_decision === 'adjusted'
+          ? `ปรับขนาดยา: เดิม ${initSummary} → ใหม่ ${finalSummary}`
+          : `แพทย์ยืนยันขนาดยาเดิม: ${finalSummary} (${due.dose_status || '-'})`,
+        ...(due.dose_decision_note ? [`หมายเหตุแพทย์: ${due.dose_decision_note}`] : []),
+      ],
+      execute: async () => {
+        await updateSheetRow('DUE', due.due_id, serializeDue(updatedDue));
       },
     });
   };
@@ -609,7 +811,21 @@ export function DueDetailForm({
 
   const handleAddSiblingDues = (e: React.FormEvent) => {
     e.preventDefault();
+    setAddVisitError('');
     if (addVisitDrugs.length === 0 || !addVisitOrderDate) return;
+
+    for (const drugName of addVisitDrugs) {
+      const draft = addVisitDoses[drugName];
+      const hasVal = Boolean(draft?.dose_value?.trim());
+      const hasIntv = Boolean(draft?.interval?.trim());
+      if (hasVal !== hasIntv) {
+        setAddVisitError(
+          `ยา ${drugName}: หากระบุขนาดยาตามออเดอร์ กรุณากรอกทั้ง "ขนาดยาต่อครั้ง" และ "ความถี่ (Interval)" ให้ครบ`
+        );
+        return;
+      }
+    }
+
     const now = nowBkkIso();
     const dueDate = addDays(addVisitOrderDate, 3);
     const newDues: DueRecord[] = [];
@@ -617,6 +833,15 @@ export function DueDetailForm({
     for (const drugName of addVisitDrugs) {
       const dueId = generateDueId(addVisitOrderDate, drugName, [...db.dues, ...newDues]);
       const dDef = DRUG_LIST.find((d) => d.name === drugName);
+      const draft = addVisitDoses[drugName] || makeDefaultDoseDraft(drugName);
+      const initVal = draft.dose_value.trim();
+      const initIntv = draft.interval.trim();
+      const hasInit = Boolean(initVal && initIntv);
+      const initUnit: DoseUnit = draft.dose_unit || dDef?.defaultUnit || 'mg';
+      const initRoute: DrugRoute = draft.route || 'IV';
+      const initLd = draft.loading_dose.trim();
+      const initDaily = hasInit ? computeDailyDoseMg(initVal, initUnit, initIntv) : null;
+
       newDues.push({
         due_id: dueId,
         order_date: addVisitOrderDate,
@@ -645,12 +870,12 @@ export function DueDetailForm({
         indication_type: dDef?.allowedTypes.length === 1 ? dDef.allowedTypes[0] : '',
         indications: [],
         indication_other: '',
-        dose_value: '',
-        dose_unit: dDef?.defaultUnit || 'mg',
-        interval: '',
-        loading_dose: '',
-        route: 'IV',
-        daily_dose_mg: '',
+        dose_value: hasInit ? initVal : '',
+        dose_unit: initUnit,
+        interval: hasInit ? initIntv : '',
+        loading_dose: hasInit ? initLd : '',
+        route: initRoute,
+        daily_dose_mg: initDaily !== null ? String(initDaily) : '',
         dose_category: '',
         dose_status: '',
         days_of_use: '',
@@ -671,6 +896,17 @@ export function DueDetailForm({
         filled_at: '',
         updated_by: currentUser.user_id,
         updated_at: now,
+        initial_dose_value: hasInit ? initVal : '',
+        initial_dose_unit: initUnit,
+        initial_route: initRoute,
+        initial_interval: hasInit ? initIntv : '',
+        initial_loading_dose: hasInit ? initLd : '',
+        initial_daily_dose_mg: initDaily !== null ? String(initDaily) : '',
+        initial_dose_status: '',
+        dose_decision: '',
+        dose_decision_note: '',
+        dose_ack_by: '',
+        dose_ack_at: '',
       });
     }
 
@@ -680,13 +916,20 @@ export function DueDetailForm({
       targetSheet: 'DUE',
       affectedCount: newDues.length,
       detailLines: [
-        ...newDues.map((d) => `${d.due_id} — ${d.drug} (ครบกำหนด ${formatThaiDate(dueDate)})`),
+        ...newDues.map((d) => {
+          const doseText = d.initial_dose_value
+            ? ` • ออเดอร์เดิม: ${formatRegimenSummary(d.initial_dose_value, d.initial_dose_unit, d.initial_route, d.initial_interval, d.initial_loading_dose)}`
+            : '';
+          return `${d.due_id} — ${d.drug}${doseText} (ครบกำหนด ${formatThaiDate(dueDate)})`;
+        }),
         'Prefill ข้อมูลผู้ป่วยและข้อมูลคลินิก (น้ำหนัก ส่วนสูง ค่าไต วอร์ด แพ้ยา โรคประจำตัว Diagnosis ตำแหน่งติดเชื้อ) ให้เรียบร้อย สามารถแก้ไขได้',
       ],
       execute: async () => {
         await appendSheetRows('DUE', newDues.map(serializeDue));
         setShowAddVisitModal(false);
         setAddVisitDrugs([]);
+        setAddVisitDoses({});
+        setAddVisitError('');
       },
     });
   };
@@ -818,6 +1061,114 @@ export function DueDetailForm({
         </div>
       </div>
 
+      {/* Pharmacist Dose Decision Alert / Audit Trail Banner */}
+      {due.fill_status === 'filled' &&
+        hasInitialDose(due) &&
+        (due.dose_decision === 'adjusted' ||
+          (due.dose_decision === 'confirm_initial' &&
+            (due.dose_status === 'สูงไป' || due.dose_status === 'ต่ำไป'))) && (() => {
+          const initSummary = formatRegimenSummary(
+            due.initial_dose_value,
+            due.initial_dose_unit,
+            due.initial_route,
+            due.initial_interval,
+            due.initial_loading_dose
+          );
+          const finalSummary = formatRegimenSummary(
+            due.dose_value,
+            due.dose_unit,
+            due.route,
+            due.interval,
+            due.loading_dose
+          );
+          const ackUser = due.dose_ack_by
+            ? db.users.find((u) => u.user_id === due.dose_ack_by)?.name || due.dose_ack_by
+            : '';
+
+          if (due.dose_ack_at) {
+            return (
+              <div
+                className="alert alert-success"
+                style={{ alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap' }}
+              >
+                <div style={{ display: 'flex', alignItems: 'flex-start', gap: 10 }}>
+                  <CheckCircle2 size={18} style={{ flexShrink: 0, marginTop: 2 }} />
+                  <div>
+                    <strong>
+                      เภสัชกรรับทราบการ{due.dose_decision === 'adjusted' ? 'ปรับขนาดยา' : 'ยืนยันขนาดยาเดิม'}แล้ว
+                    </strong>{' '}
+                    ({ackUser} • {formatThaiDate(due.dose_ack_at)})
+                    <div style={{ fontSize: '0.84rem', marginTop: 2 }}>
+                      {due.dose_decision === 'adjusted' ? (
+                        <>
+                          เดิม: <strong>{initSummary}</strong> → ใหม่ (แพทย์ปรับ):{' '}
+                          <strong>{finalSummary}</strong>
+                        </>
+                      ) : (
+                        <>
+                          ยืนยันใช้ขนาดเดิม: <strong>{finalSummary}</strong> ({due.dose_status})
+                        </>
+                      )}
+                      {due.dose_decision_note && <> • หมายเหตุแพทย์: {due.dose_decision_note}</>}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            );
+          }
+
+          const isAdjusted = due.dose_decision === 'adjusted';
+          return (
+            <div
+              className={`alert ${isAdjusted ? 'alert-danger' : 'alert-warning'}`}
+              role="alert"
+              style={{ alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 12 }}
+            >
+              <div style={{ display: 'flex', alignItems: 'flex-start', gap: 10 }}>
+                <Bell size={19} style={{ flexShrink: 0, marginTop: 2 }} />
+                <div>
+                  <div style={{ fontWeight: 700 }}>
+                    {isAdjusted
+                      ? 'แจ้งเตือนเภสัชกร: แพทย์ปรับเปลี่ยนขนาดยา (รอรับทราบและปรับจ่ายยา)'
+                      : `แจ้งเตือนเภสัชกร: แพทย์ยืนยันใช้ขนาดยาเดิม แม้คำนวณได้ว่า "${due.dose_status}" (รอรับทราบ)`}
+                  </div>
+                  <div style={{ fontSize: '0.86rem', marginTop: 3 }}>
+                    {isAdjusted ? (
+                      <>
+                        ขนาดยาเดิม (ออเดอร์): <strong>{initSummary}</strong>
+                        {due.initial_dose_status ? ` (${due.initial_dose_status})` : ''} →{' '}
+                        ขนาดยาใหม่ (แพทย์ปรับ): <strong>{finalSummary}</strong>
+                        {due.dose_status ? ` (${due.dose_status})` : ''}
+                      </>
+                    ) : (
+                      <>
+                        ขนาดยาที่ยืนยันใช้: <strong>{finalSummary}</strong> ({due.dose_status})
+                      </>
+                    )}
+                  </div>
+                  {due.dose_decision_note && (
+                    <div style={{ fontSize: '0.84rem', marginTop: 2 }}>
+                      หมายเหตุแพทย์: <strong>{due.dose_decision_note}</strong>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {isPharmacist && (
+                <button
+                  id="btn-acknowledge-dose"
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={handleAcknowledgeDose}
+                >
+                  <CheckCircle2 size={15} />
+                  รับทราบ / ปรับจ่ายยาแล้ว
+                </button>
+              )}
+            </div>
+          );
+        })()}
+
       {/* Patient & Order Header */}
       <div className="section-block">
         <div className="section-head">
@@ -926,6 +1277,8 @@ export function DueDetailForm({
                   className="btn btn-sm"
                   onClick={() => {
                     setAddVisitDrugs([]);
+                    setAddVisitDoses({});
+                    setAddVisitError('');
                     setAddVisitOrderDate(todayBkk());
                     setAddVisitStartDate(todayBkk());
                     setShowAddVisitModal(true);
@@ -1343,10 +1696,165 @@ export function DueDetailForm({
               />
             </div>
 
+            {/* Initial Ordered Dose Comparison & Doctor Decision Card */}
+            {initialDosePresent && (
+              <div className="col-12">
+                <div
+                  style={{
+                    border:
+                      initialDoseEval?.doseStatus === 'สูงไป'
+                        ? '1px solid var(--danger-border)'
+                        : initialDoseEval?.doseStatus === 'ต่ำไป'
+                        ? '1px solid var(--warning-border)'
+                        : '1px solid var(--info-border)',
+                    background:
+                      initialDoseEval?.doseStatus === 'สูงไป'
+                        ? 'var(--danger-bg)'
+                        : initialDoseEval?.doseStatus === 'ต่ำไป'
+                        ? 'var(--warning-bg)'
+                        : 'var(--info-bg)',
+                    borderRadius: 'var(--radius-md)',
+                    padding: '14px 16px',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 10,
+                  }}
+                >
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'flex-start',
+                      justifyContent: 'space-between',
+                      gap: 10,
+                      flexWrap: 'wrap',
+                    }}
+                  >
+                    <div>
+                      <div style={{ fontSize: '0.8rem', fontWeight: 600, color: 'var(--text-secondary)' }}>
+                        ขนาดยาเริ่มต้นตามออเดอร์ (เภสัชกรบันทึกตอนสร้างใบ DUE)
+                      </div>
+                      <div style={{ fontSize: '1.02rem', fontWeight: 700, marginTop: 2 }}>
+                        {form.drug}{' '}
+                        {formatRegimenSummary(
+                          form.initial_dose_value,
+                          form.initial_dose_unit,
+                          form.initial_route,
+                          form.initial_interval,
+                          form.initial_loading_dose
+                        )}
+                        {initialDoseEval?.dailyDoseMg !== null && initialDoseEval?.dailyDoseMg !== undefined && (
+                          <span style={{ fontWeight: 500, fontSize: '0.88rem', marginLeft: 8 }}>
+                            ({initialDoseEval.dailyDoseMg.toLocaleString()} mg/day)
+                          </span>
+                        )}
+                      </div>
+                      {initialDoseEval && (
+                        <div style={{ fontSize: '0.83rem', color: 'var(--text-secondary)', marginTop: 2 }}>
+                          {initialDoseEval.explanation}
+                        </div>
+                      )}
+                    </div>
+
+                    <div>
+                      {initialDoseEval?.doseStatus === 'เหมาะสม' && (
+                        <span className="badge badge-success" style={{ fontSize: '0.86rem', padding: '4px 10px' }}>
+                          ขนาดเดิม: เหมาะสม
+                        </span>
+                      )}
+                      {initialDoseEval?.doseStatus === 'สูงไป' && (
+                        <span className="badge badge-danger" style={{ fontSize: '0.86rem', padding: '4px 10px' }}>
+                          ขนาดเดิม: สูงกว่าเกณฑ์
+                        </span>
+                      )}
+                      {initialDoseEval?.doseStatus === 'ต่ำไป' && (
+                        <span className="badge badge-warning" style={{ fontSize: '0.86rem', padding: '4px 10px' }}>
+                          ขนาดเดิม: ต่ำกว่าเกณฑ์
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  <div
+                    style={{
+                      borderTop: '1px solid rgba(15, 34, 43, 0.12)',
+                      paddingTop: 10,
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 8,
+                    }}
+                  >
+                    <div style={{ fontSize: '0.84rem', fontWeight: 600 }}>
+                      การตัดสินใจของแพทย์ต่อขนาดยา:
+                    </div>
+                    <div className="choice-grid">
+                      <label
+                        className={`choice-pill ${
+                          (form.dose_decision === 'confirm_initial' ||
+                            (!form.dose_decision &&
+                              !doseModifiedFromInitial &&
+                              initialDoseEval?.doseStatus === 'เหมาะสม'))
+                            ? 'selected'
+                            : ''
+                        }`}
+                      >
+                        <input
+                          type="radio"
+                          name="dose_decision"
+                          disabled={!canFillDoctorSection}
+                          checked={
+                            form.dose_decision === 'confirm_initial' ||
+                            (!form.dose_decision &&
+                              !doseModifiedFromInitial &&
+                              initialDoseEval?.doseStatus === 'เหมาะสม')
+                          }
+                          onChange={() => handleSelectDoseDecision('confirm_initial')}
+                        />
+                        <span>ยืนยันใช้ขนาดยาเดิมตามออเดอร์</span>
+                      </label>
+
+                      <label
+                        className={`choice-pill ${
+                          form.dose_decision === 'adjusted' || doseModifiedFromInitial
+                            ? 'selected'
+                            : ''
+                        }`}
+                      >
+                        <input
+                          type="radio"
+                          name="dose_decision"
+                          disabled={!canFillDoctorSection}
+                          checked={form.dose_decision === 'adjusted' || doseModifiedFromInitial}
+                          onChange={() => handleSelectDoseDecision('adjusted')}
+                        />
+                        <span>ปรับเปลี่ยนขนาดยา (แก้ไขในช่องด้านล่าง)</span>
+                      </label>
+                    </div>
+
+                    <div className="field" style={{ marginTop: 2 }}>
+                      <label htmlFor="due-dose-decision-note" style={{ fontSize: '0.8rem' }}>
+                        หมายเหตุการยืนยัน / ปรับขนาดยา (ไม่บังคับ — แสดงให้เภสัชกรเห็นเพื่อปรับจ่ายยา)
+                      </label>
+                      <input
+                        id="due-dose-decision-note"
+                        className="input"
+                        disabled={!canFillDoctorSection}
+                        placeholder="เช่น ปรับลดตามค่า CrCl หรือ เหตุผลทางคลินิกที่ยืนยันใช้ขนาดเดิม"
+                        value={form.dose_decision_note}
+                        onChange={(e) =>
+                          setForm({ ...form, dose_decision_note: e.target.value })
+                        }
+                      />
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
+
             {/* Regimen / Dosing: Dose -> Route -> Interval -> Loading Dose */}
             <div className="field col-3">
               <label htmlFor="due-dose-val">
-                ขนาดยาต่อครั้ง <span className="req-star">*</span>
+                ขนาดยาต่อครั้ง{initialDosePresent && (form.dose_decision === 'adjusted' || doseModifiedFromInitial) ? ' (ขนาดใหม่)' : ''}{' '}
+                <span className="req-star">*</span>
               </label>
               <div style={{ display: 'flex', gap: 6 }}>
                 <input
@@ -1357,7 +1865,7 @@ export function DueDetailForm({
                   min="0"
                   disabled={!canFillDoctorSection}
                   value={form.dose_value}
-                  onChange={(e) => setForm({ ...form, dose_value: e.target.value })}
+                  onChange={(e) => handleDoseFieldChange({ dose_value: e.target.value })}
                 />
                 <select
                   id="due-dose-unit"
@@ -1366,7 +1874,7 @@ export function DueDetailForm({
                   disabled={!canFillDoctorSection}
                   value={form.dose_unit}
                   onChange={(e) =>
-                    setForm({ ...form, dose_unit: e.target.value as DoseUnit })
+                    handleDoseFieldChange({ dose_unit: e.target.value as DoseUnit })
                   }
                 >
                   <option value="mg">mg</option>
@@ -1383,7 +1891,7 @@ export function DueDetailForm({
                 disabled={!canFillDoctorSection}
                 value={form.route}
                 onChange={(e) =>
-                  setForm({ ...form, route: e.target.value as DrugRoute })
+                  handleDoseFieldChange({ route: e.target.value as DrugRoute })
                 }
               >
                 <option value="IV">IV (ฉีดเข้าหลอดเลือดดำ)</option>
@@ -1401,7 +1909,7 @@ export function DueDetailForm({
                 className="select"
                 disabled={!canFillDoctorSection}
                 value={form.interval}
-                onChange={(e) => setForm({ ...form, interval: e.target.value })}
+                onChange={(e) => handleDoseFieldChange({ interval: e.target.value })}
               >
                 <option value="">-- เลือก --</option>
                 {INTERVAL_OPTIONS.map((o) => (
@@ -1421,7 +1929,7 @@ export function DueDetailForm({
                 placeholder="เช่น 300 mg, 1 g"
                 disabled={!canFillDoctorSection}
                 value={form.loading_dose}
-                onChange={(e) => setForm({ ...form, loading_dose: e.target.value })}
+                onChange={(e) => handleDoseFieldChange({ loading_dose: e.target.value })}
               />
             </div>
 
@@ -1437,6 +1945,33 @@ export function DueDetailForm({
                       ? `${doseEval.dailyDoseMg.toLocaleString()} mg/day`
                       : 'รอข้อมูลขนาดยาและความถี่'}
                   </div>
+                  {initialDosePresent && doseModifiedFromInitial && (
+                    <div
+                      style={{
+                        fontSize: '0.84rem',
+                        color: 'var(--brand-primary)',
+                        fontWeight: 600,
+                        marginTop: 3,
+                      }}
+                    >
+                      เทียบการปรับขนาดยา: เดิม{' '}
+                      {formatRegimenSummary(
+                        form.initial_dose_value,
+                        form.initial_dose_unit,
+                        form.initial_route,
+                        form.initial_interval,
+                        form.initial_loading_dose
+                      )}{' '}
+                      → ใหม่{' '}
+                      {formatRegimenSummary(
+                        form.dose_value,
+                        form.dose_unit,
+                        form.route,
+                        form.interval,
+                        form.loading_dose
+                      )}
+                    </div>
+                  )}
                   <div style={{ fontSize: '0.84rem', color: 'var(--text-secondary)', marginTop: 3 }}>
                     {doseEval.explanation}
                   </div>
@@ -2149,6 +2684,13 @@ export function DueDetailForm({
 
             <form onSubmit={handleAddSiblingDues}>
               <div className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+                {addVisitError && (
+                  <div className="alert alert-danger" role="alert" style={{ marginBottom: 0 }}>
+                    <AlertCircle size={17} />
+                    <span>{addVisitError}</span>
+                  </div>
+                )}
+
                 <div
                   style={{
                     background: 'var(--bg-muted)',
@@ -2195,11 +2737,17 @@ export function DueDetailForm({
                             type="checkbox"
                             checked={checked}
                             onChange={() =>
-                              setAddVisitDrugs((prev) =>
-                                prev.includes(d.name)
-                                  ? prev.filter((item) => item !== d.name)
-                                  : [...prev, d.name]
-                              )
+                              setAddVisitDrugs((prev) => {
+                                if (prev.includes(d.name)) {
+                                  return prev.filter((item) => item !== d.name);
+                                }
+                                setAddVisitDoses((curr) =>
+                                  curr[d.name]
+                                    ? curr
+                                    : { ...curr, [d.name]: makeDefaultDoseDraft(d.name) }
+                                );
+                                return [...prev, d.name];
+                              })
                             }
                           />
                           <span>
@@ -2221,6 +2769,116 @@ export function DueDetailForm({
                     })}
                   </div>
                 </div>
+
+                {addVisitDrugs.length > 0 && (
+                  <div className="field">
+                    <label>ขนาดยาตามออเดอร์ที่แพทย์สั่ง (ระบุได้ทันที — ไม่บังคับ)</label>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                      {addVisitDrugs.map((drugName) => {
+                        const draft = addVisitDoses[drugName] || makeDefaultDoseDraft(drugName);
+                        const patchDose = (patch: Partial<InitialDoseDraft>) =>
+                          setAddVisitDoses((prev) => ({
+                            ...prev,
+                            [drugName]: {
+                              ...(prev[drugName] || makeDefaultDoseDraft(drugName)),
+                              ...patch,
+                            },
+                          }));
+                        return (
+                          <div
+                            key={drugName}
+                            style={{
+                              background: 'var(--bg-muted)',
+                              border: '1px solid var(--border-subtle)',
+                              borderRadius: 'var(--radius-sm)',
+                              padding: '10px 12px',
+                            }}
+                          >
+                            <div
+                              style={{
+                                fontWeight: 700,
+                                fontSize: '0.86rem',
+                                color: 'var(--brand-primary)',
+                                marginBottom: 8,
+                              }}
+                            >
+                              {drugName}
+                            </div>
+                            <div className="form-grid" style={{ gap: 8 }}>
+                              <div className="field col-4">
+                                <label style={{ fontSize: '0.78rem' }}>ขนาดยาต่อครั้ง</label>
+                                <div style={{ display: 'flex', gap: 6 }}>
+                                  <input
+                                    className="input"
+                                    type="number"
+                                    step="any"
+                                    min="0"
+                                    placeholder="เช่น 1, 500"
+                                    value={draft.dose_value}
+                                    onChange={(e) => patchDose({ dose_value: e.target.value })}
+                                  />
+                                  <select
+                                    className="select"
+                                    style={{ width: 74, flexShrink: 0 }}
+                                    value={draft.dose_unit}
+                                    onChange={(e) =>
+                                      patchDose({ dose_unit: e.target.value as DoseUnit })
+                                    }
+                                  >
+                                    <option value="mg">mg</option>
+                                    <option value="g">g</option>
+                                  </select>
+                                </div>
+                              </div>
+
+                              <div className="field col-3">
+                                <label style={{ fontSize: '0.78rem' }}>Route</label>
+                                <select
+                                  className="select"
+                                  value={draft.route}
+                                  onChange={(e) =>
+                                    patchDose({ route: e.target.value as DrugRoute })
+                                  }
+                                >
+                                  <option value="IV">IV</option>
+                                  <option value="PO">PO</option>
+                                  <option value="NB">NB</option>
+                                </select>
+                              </div>
+
+                              <div className="field col-3">
+                                <label style={{ fontSize: '0.78rem' }}>Interval</label>
+                                <select
+                                  className="select"
+                                  value={draft.interval}
+                                  onChange={(e) => patchDose({ interval: e.target.value })}
+                                >
+                                  <option value="">-- เลือก --</option>
+                                  {INTERVAL_OPTIONS.map((o) => (
+                                    <option key={o.value} value={o.value}>
+                                      {o.value}
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+
+                              <div className="field col-2">
+                                <label style={{ fontSize: '0.78rem' }}>Loading</label>
+                                <input
+                                  className="input"
+                                  type="text"
+                                  placeholder="เช่น 1 g"
+                                  value={draft.loading_dose}
+                                  onChange={(e) => patchDose({ loading_dose: e.target.value })}
+                                />
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
 
                 <div className="form-grid">
                   <div className="field col-6">

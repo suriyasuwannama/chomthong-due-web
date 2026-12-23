@@ -2,6 +2,7 @@ import {
   Activity,
   AlertCircle,
   BarChart3,
+  Bell,
   CalendarClock,
   ClipboardCheck,
   FileText,
@@ -31,7 +32,7 @@ import {
 } from './services/gasApi';
 import { loadAllDatabaseTabs } from './services/sheetsDb';
 import type { DatabaseSnapshot, PendingMutation, UserRecord } from './types/due';
-import { isOverdue } from './utils/clinical';
+import { isOverdue, needsPharmacistDoseAck } from './utils/clinical';
 
 type RouteTab = 'due' | 'de-escalate' | 'continuation' | 'dashboard' | 'dose-rules' | 'users';
 
@@ -148,18 +149,24 @@ export default function App() {
 
   // Live pending/overdue counts for sidebar badges
   const badgeCounts = useMemo(() => {
-    if (!db || !currentUser) return { due: 0, dueOverdue: 0, deesc: 0, cont: 0, reviewRules: 0 };
+    if (!db || !currentUser) {
+      return { due: 0, dueOverdue: 0, doseAck: 0, deesc: 0, cont: 0, reviewRules: 0 };
+    }
     const isDoc = currentUser.role === 'doctor';
     const dueMap = new Map(db.dues.map((d) => [d.due_id, d]));
 
     let due = 0;
     let dueOverdue = 0;
+    let doseAck = 0;
     for (const d of db.dues) {
       if (d.fill_status === 'deleted') continue;
       if (isDoc && d.doctor_id !== currentUser.user_id) continue;
       if (d.fill_status === 'pending' || d.fill_status === 'draft') {
         due += 1;
         if (isOverdue(d.due_date, d.fill_status)) dueOverdue += 1;
+      }
+      if (currentUser.role === 'pharmacist' && needsPharmacistDoseAck(d)) {
+        doseAck += 1;
       }
     }
 
@@ -182,7 +189,7 @@ export default function App() {
     }
 
     const reviewRules = db.doseRules.filter((r) => r.needs_review).length;
-    return { due, dueOverdue, deesc, cont, reviewRules };
+    return { due, dueOverdue, doseAck, deesc, cont, reviewRules };
   }, [db, currentUser]);
 
   // Unauthenticated -> Email/Password Login Screen
@@ -242,9 +249,13 @@ export default function App() {
               <FileText size={17} />
               <span>ใบ DUE หลัก</span>
             </span>
-            {badgeCounts.due > 0 && (
-              <span className={`nav-badge ${badgeCounts.dueOverdue > 0 ? 'urgent' : ''}`}>
-                {badgeCounts.due}
+            {(badgeCounts.due > 0 || badgeCounts.doseAck > 0) && (
+              <span
+                className={`nav-badge ${
+                  badgeCounts.dueOverdue > 0 || badgeCounts.doseAck > 0 ? 'urgent' : ''
+                }`}
+              >
+                {badgeCounts.doseAck > 0 ? `${badgeCounts.due + badgeCounts.doseAck}` : badgeCounts.due}
               </span>
             )}
           </button>
@@ -395,6 +406,36 @@ export default function App() {
               <div>{toast}</div>
             </div>
           )}
+
+          {currentUser.role === 'pharmacist' &&
+            badgeCounts.doseAck > 0 &&
+            route.tab !== 'due' && (
+              <div
+                className="alert alert-danger"
+                role="alert"
+                style={{
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  flexWrap: 'wrap',
+                  gap: 10,
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                  <Bell size={18} style={{ flexShrink: 0 }} />
+                  <span>
+                    <strong>แจ้งเตือนเภสัชกร:</strong> มีใบ DUE ที่แพทย์ปรับเปลี่ยน/ยืนยันขนาดยา รอรับทราบ{' '}
+                    <strong>{badgeCounts.doseAck} รายการ</strong>
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => navigate('due')}
+                >
+                  ไปดูรายการใบ DUE
+                </button>
+              </div>
+            )}
 
           {route.tab === 'due' && !selectedDue && (
             <DueListView

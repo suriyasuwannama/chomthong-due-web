@@ -389,3 +389,73 @@ export function findSubFormsToCancelOnStop(
   );
   return { deEscalatesToCancel, continuationsToCancel };
 }
+
+export function formatRegimenSummary(
+  doseValue: string,
+  doseUnit: string,
+  route: string,
+  interval: string,
+  loadingDose = ''
+): string {
+  const val = (doseValue || '').trim();
+  const intv = (interval || '').trim();
+  if (!val && !intv) return '-';
+  const parts = [
+    val ? `${val} ${doseUnit || 'mg'}` : '',
+    route || 'IV',
+    intv,
+  ].filter(Boolean);
+  const base = parts.join(' ');
+  const ld = (loadingDose || '').trim();
+  return ld ? `${base} (LD: ${ld})` : base;
+}
+
+export function hasInitialDose(
+  due: Pick<DueRecord, 'initial_dose_value' | 'initial_interval'>
+): boolean {
+  return Boolean((due.initial_dose_value || '').trim() && (due.initial_interval || '').trim());
+}
+
+export function isDoseModifiedFromInitial(
+  due: Pick<
+    DueRecord,
+    | 'initial_dose_value'
+    | 'initial_dose_unit'
+    | 'initial_route'
+    | 'initial_interval'
+    | 'initial_loading_dose'
+    | 'dose_value'
+    | 'dose_unit'
+    | 'route'
+    | 'interval'
+    | 'loading_dose'
+  >
+): boolean {
+  if (!hasInitialDose(due)) return false;
+  const initVal = Number(due.initial_dose_value);
+  const currVal = Number(due.dose_value);
+  const valChanged =
+    !Number.isNaN(initVal) && !Number.isNaN(currVal)
+      ? initVal !== currVal
+      : (due.initial_dose_value || '').trim() !== (due.dose_value || '').trim();
+  return (
+    valChanged ||
+    (due.initial_dose_unit || 'mg') !== (due.dose_unit || 'mg') ||
+    (due.initial_route || 'IV') !== (due.route || 'IV') ||
+    (due.initial_interval || '').trim() !== (due.interval || '').trim() ||
+    (due.initial_loading_dose || '').trim() !== (due.loading_dose || '').trim()
+  );
+}
+
+/** True when pharmacist needs to review / adjust dispensed drug after doctor's dose decision */
+export function needsPharmacistDoseAck(due: DueRecord): boolean {
+  if (due.fill_status !== 'filled' || Boolean(due.dose_ack_at)) return false;
+  if (due.dose_decision === 'adjusted') return true;
+  if (
+    due.dose_decision === 'confirm_initial' &&
+    (due.dose_status === 'สูงไป' || due.dose_status === 'ต่ำไป')
+  ) {
+    return true;
+  }
+  return false;
+}

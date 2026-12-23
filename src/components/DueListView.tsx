@@ -1,9 +1,11 @@
-import { AlertCircle, CheckCircle2, Clock, FilePlus2, Search, Trash2, X } from 'lucide-react';
+import { AlertCircle, Bell, CheckCircle2, Clock, FilePlus2, Search, Trash2, X } from 'lucide-react';
 import { useMemo, useState } from 'react';
-import { DRUG_LIST, WARD_LIST } from '../types/due';
+import { DRUG_LIST, INTERVAL_OPTIONS, WARD_LIST } from '../types/due';
 import type {
   DatabaseSnapshot,
+  DoseUnit,
   DrugName,
+  DrugRoute,
   DueRecord,
   PatientRecord,
   PendingMutation,
@@ -19,13 +21,35 @@ import {
 import {
   addDays,
   computeAgeFromBirthDate,
+  computeDailyDoseMg,
+  formatRegimenSummary,
   formatThaiDate,
   generateDueId,
   isFilledLate,
   isOverdue,
+  needsPharmacistDoseAck,
   nowBkkIso,
   todayBkk,
 } from '../utils/clinical';
+
+interface InitialDoseDraft {
+  dose_value: string;
+  dose_unit: DoseUnit;
+  route: DrugRoute;
+  interval: string;
+  loading_dose: string;
+}
+
+function makeDefaultDoseDraft(drugName: DrugName): InitialDoseDraft {
+  const def = DRUG_LIST.find((d) => d.name === drugName);
+  return {
+    dose_value: '',
+    dose_unit: def?.defaultUnit || 'mg',
+    route: 'IV',
+    interval: '',
+    loading_dose: '',
+  };
+}
 
 interface DueListViewProps {
   db: DatabaseSnapshot;
@@ -46,10 +70,13 @@ export function DueListView({
   const [evalFilter, setEvalFilter] = useState('ALL');
   const [showCreateModal, setShowCreateModal] = useState(false);
 
-  // Create DUE modal state (supports selecting multiple drugs in one Visit)
+  // Create DUE modal state (supports selecting multiple drugs in one Visit + per-drug initial ordered dose)
   const [orderDate, setOrderDate] = useState(todayBkk());
   const [startDate, setStartDate] = useState(todayBkk());
   const [selectedDrugs, setSelectedDrugs] = useState<DrugName[]>(['Meropenem']);
+  const [initialDoses, setInitialDoses] = useState<Partial<Record<DrugName, InitialDoseDraft>>>({
+    Meropenem: makeDefaultDoseDraft('Meropenem'),
+  });
   const [hn, setHn] = useState('');
   const [fullName, setFullName] = useState('');
   const [sex, setSex] = useState('');
@@ -78,6 +105,14 @@ export function DueListView({
     [db.users]
   );
 
+  const pendingDoseAckDues = useMemo(
+    () =>
+      currentUser.role === 'pharmacist'
+        ? db.dues.filter((d) => d.fill_status !== 'deleted' && needsPharmacistDoseAck(d))
+        : [],
+    [db.dues, currentUser.role]
+  );
+
   // Role-based scoping
   const visibleDues = useMemo(() => {
     const today = todayBkk();
@@ -95,6 +130,7 @@ export function DueListView({
           return false;
         }
         if (statusFilter === 'FILLED' && d.fill_status !== 'filled') return false;
+        if (statusFilter === 'DOSE_ACK' && !needsPharmacistDoseAck(d)) return false;
         if (evalFilter === 'PENDING' && d.eval_status !== 'pending') return false;
         if (evalFilter === 'EVALUATED' && d.eval_status !== 'evaluated') return false;
 
@@ -187,11 +223,28 @@ export function DueListView({
   };
 
   const toggleCreateDrug = (drugName: DrugName) => {
-    setSelectedDrugs((prev) =>
-      prev.includes(drugName)
-        ? prev.filter((d) => d !== drugName)
-        : [...prev, drugName]
-    );
+    setSelectedDrugs((prev) => {
+      if (prev.includes(drugName)) {
+        return prev.filter((d) => d !== drugName);
+      }
+      setInitialDoses((curr) =>
+        curr[drugName] ? curr : { ...curr, [drugName]: makeDefaultDoseDraft(drugName) }
+      );
+      return [...prev, drugName];
+    });
+  };
+
+  const updateInitialDose = (
+    drugName: DrugName,
+    patch: Partial<InitialDoseDraft>
+  ) => {
+    setInitialDoses((prev) => ({
+      ...prev,
+      [drugName]: {
+        ...(prev[drugName] || makeDefaultDoseDraft(drugName)),
+        ...patch,
+      },
+    }));
   };
 
   const resetCreateForm = () => {
@@ -199,6 +252,7 @@ export function DueListView({
     setOrderDate(t);
     setStartDate(t);
     setSelectedDrugs(['Meropenem']);
+    setInitialDoses({ Meropenem: makeDefaultDoseDraft('Meropenem') });
     setHn('');
     setFullName('');
     setSex('');
@@ -236,6 +290,19 @@ export function DueListView({
       return;
     }
 
+    // Validate partial initial dose input (if pharmacist typed dose_value without interval or vice versa)
+    for (const drugName of selectedDrugs) {
+      const draft = initialDoses[drugName];
+      const hasVal = Boolean(draft?.dose_value?.trim());
+      const hasIntv = Boolean(draft?.interval?.trim());
+      if (hasVal !== hasIntv) {
+        setFormError(
+          `ยา ${drugName}: หากระบุขนาดยาตามออเดอร์ กรุณากรอกทั้ง "ขนาดยาต่อครั้ง" และ "ความถี่ (Interval)" ให้ครบ (หรือเว้นว่างทั้งคู่)`
+        );
+        return;
+      }
+    }
+
     const dueDate = addDays(orderDate, 3);
     const now = nowBkkIso();
     const existingPatient = matchedPatient || patientMap.get(cleanHn) || null;
@@ -253,6 +320,15 @@ export function DueListView({
     for (const drugName of selectedDrugs) {
       const dueId = generateDueId(orderDate, drugName, [...db.dues, ...newDues]);
       const drugDef = DRUG_LIST.find((d) => d.name === drugName);
+      const draft = initialDoses[drugName] || makeDefaultDoseDraft(drugName);
+      const initVal = draft.dose_value.trim();
+      const initIntv = draft.interval.trim();
+      const hasInit = Boolean(initVal && initIntv);
+      const initUnit: DoseUnit = draft.dose_unit || drugDef?.defaultUnit || 'mg';
+      const initRoute: DrugRoute = draft.route || 'IV';
+      const initLd = draft.loading_dose.trim();
+      const initDaily = hasInit ? computeDailyDoseMg(initVal, initUnit, initIntv) : null;
+
       newDues.push({
         due_id: dueId,
         order_date: orderDate,
@@ -278,12 +354,12 @@ export function DueListView({
         indication_type: drugDef?.allowedTypes.length === 1 ? drugDef.allowedTypes[0] : '',
         indications: [],
         indication_other: '',
-        dose_value: '',
-        dose_unit: drugDef?.defaultUnit || 'mg',
-        interval: '',
-        loading_dose: '',
-        route: 'IV',
-        daily_dose_mg: '',
+        dose_value: hasInit ? initVal : '',
+        dose_unit: initUnit,
+        interval: hasInit ? initIntv : '',
+        loading_dose: hasInit ? initLd : '',
+        route: initRoute,
+        daily_dose_mg: initDaily !== null ? String(initDaily) : '',
         dose_category: '',
         dose_status: '',
         days_of_use: '',
@@ -304,6 +380,17 @@ export function DueListView({
         filled_at: '',
         updated_by: currentUser.user_id,
         updated_at: now,
+        initial_dose_value: hasInit ? initVal : '',
+        initial_dose_unit: initUnit,
+        initial_route: initRoute,
+        initial_interval: hasInit ? initIntv : '',
+        initial_loading_dose: hasInit ? initLd : '',
+        initial_daily_dose_mg: initDaily !== null ? String(initDaily) : '',
+        initial_dose_status: '',
+        dose_decision: '',
+        dose_decision_note: '',
+        dose_ack_by: '',
+        dose_ack_at: '',
       });
     }
 
@@ -340,7 +427,12 @@ export function DueListView({
       targetSheet: touchesPatients ? 'Patients, DUE' : 'DUE',
       affectedCount: newDues.length + (touchesPatients ? 1 : 0),
       detailLines: [
-        ...newDues.map((d) => `${d.due_id} — ${d.drug} (ครบกำหนด ${formatThaiDate(dueDate)})`),
+        ...newDues.map((d) => {
+          const doseText = d.initial_dose_value
+            ? ` • ออเดอร์เดิม: ${formatRegimenSummary(d.initial_dose_value, d.initial_dose_unit, d.initial_route, d.initial_interval, d.initial_loading_dose)}`
+            : '';
+          return `${d.due_id} — ${d.drug}${doseText} (ครบกำหนด ${formatThaiDate(dueDate)})`;
+        }),
         ...(siblingSource
           ? [`Prefill ข้อมูลคลินิกจากใบ ${siblingSource.due_id} ใน Visit เดียวกัน (แก้ไขได้ภายหลัง)`]
           : []),
@@ -407,6 +499,52 @@ export function DueListView({
 
   return (
     <div>
+      {currentUser.role === 'pharmacist' && pendingDoseAckDues.length > 0 && (() => {
+        const adjustedCount = pendingDoseAckDues.filter((d) => d.dose_decision === 'adjusted').length;
+        const confirmOutOfRangeCount = pendingDoseAckDues.length - adjustedCount;
+        const showingOnlyAck = statusFilter === 'DOSE_ACK';
+        return (
+          <div
+            className={`alert ${adjustedCount > 0 ? 'alert-danger' : 'alert-warning'}`}
+            role="alert"
+            style={{
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              flexWrap: 'wrap',
+              gap: 10,
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'flex-start', gap: 10 }}>
+              <Bell size={18} style={{ flexShrink: 0, marginTop: 2 }} />
+              <div>
+                <strong>
+                  แจ้งเตือนเภสัชกร: มีคำสั่งขนาดยารอรับทราบ {pendingDoseAckDues.length} รายการ
+                </strong>
+                <div style={{ fontSize: '0.84rem', marginTop: 2 }}>
+                  {adjustedCount > 0 && (
+                    <span>แพทย์ปรับเปลี่ยนขนาดยา {adjustedCount} รายการ</span>
+                  )}
+                  {adjustedCount > 0 && confirmOutOfRangeCount > 0 && <span> • </span>}
+                  {confirmOutOfRangeCount > 0 && (
+                    <span>ยืนยันใช้ขนาดเดิม (สูง/ต่ำกว่าเกณฑ์) {confirmOutOfRangeCount} รายการ</span>
+                  )}
+                  <span> — กดเปิดใบ DUE เพื่อตรวจสอบและกดรับทราบหลังปรับจ่ายยา</span>
+                </div>
+              </div>
+            </div>
+
+            <button
+              id="btn-filter-dose-ack"
+              type="button"
+              className="btn btn-sm"
+              onClick={() => setStatusFilter(showingOnlyAck ? 'ACTIVE' : 'DOSE_ACK')}
+            >
+              {showingOnlyAck ? 'แสดงใบ DUE ทั้งหมด' : `ดูเฉพาะที่รอรับทราบ (${pendingDoseAckDues.length})`}
+            </button>
+          </div>
+        );
+      })()}
+
       <div className="toolbar">
         <div className="toolbar-group" style={{ flex: 1, minWidth: 240 }}>
           <div style={{ position: 'relative', flex: '1 1 220px', maxWidth: 320 }}>
@@ -457,6 +595,11 @@ export function DueListView({
             <option value="PENDING">รอกรอก / ร่าง</option>
             <option value="OVERDUE">เกินกำหนด</option>
             <option value="FILLED">กรอกแล้ว</option>
+            {currentUser.role === 'pharmacist' && (
+              <option value="DOSE_ACK">
+                รอเภสัชรับทราบขนาดยา ({pendingDoseAckDues.length})
+              </option>
+            )}
           </select>
 
           {currentUser.role === 'pharmacist' && (
@@ -530,6 +673,25 @@ export function DueListView({
                 {visibleDues.map((d) => {
                   const pt = patientMap.get(d.hn);
                   const doc = userMap.get(d.doctor_id);
+                  const needsAck = needsPharmacistDoseAck(d);
+                  const initDoseSummary = d.initial_dose_value
+                    ? formatRegimenSummary(
+                        d.initial_dose_value,
+                        d.initial_dose_unit,
+                        d.initial_route,
+                        d.initial_interval,
+                        d.initial_loading_dose
+                      )
+                    : '';
+                  const finalDoseSummary = d.dose_value
+                    ? formatRegimenSummary(
+                        d.dose_value,
+                        d.dose_unit,
+                        d.route,
+                        d.interval,
+                        d.loading_dose
+                      )
+                    : '';
                   return (
                     <tr key={d.due_id} className="clickable" onClick={() => onSelectDue(d.due_id)}>
                       <td className="mono" style={{ fontWeight: 600, color: 'var(--brand-primary)' }}>
@@ -540,6 +702,26 @@ export function DueListView({
                         {d.indication_type && (
                           <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
                             {d.indication_type}
+                          </div>
+                        )}
+                        {d.dose_decision === 'adjusted' && initDoseSummary && (
+                          <div style={{ marginTop: 4, display: 'flex', flexDirection: 'column', gap: 2 }}>
+                            <span
+                              className={`badge ${needsAck ? 'badge-danger' : 'badge-info'}`}
+                              style={{ width: 'fit-content', fontSize: '0.72rem' }}
+                            >
+                              {needsAck ? 'แพทย์ปรับโดส (รอรับทราบ)' : 'ปรับโดสแล้ว'}
+                            </span>
+                            <span style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>
+                              {initDoseSummary} → {finalDoseSummary}
+                            </span>
+                          </div>
+                        )}
+                        {d.dose_decision === 'confirm_initial' && needsAck && (
+                          <div style={{ marginTop: 4 }}>
+                            <span className="badge badge-warning" style={{ fontSize: '0.72rem' }}>
+                              ยืนยันโดสเดิม ({d.dose_status}) รอรับทราบ
+                            </span>
                           </div>
                         )}
                       </td>
@@ -662,6 +844,125 @@ export function DueListView({
                       })}
                     </div>
                   </div>
+
+                  {selectedDrugs.length > 0 && (
+                    <div className="field col-12">
+                      <label>
+                        ขนาดยาตามออเดอร์ที่แพทย์สั่ง (ระบุได้ทันที — ไม่บังคับ)
+                      </label>
+                      <span className="field-hint" style={{ marginTop: -2, marginBottom: 4 }}>
+                        เมื่อแพทย์กรอกค่า CrCl ระบบจะนำขนาดยานี้มาคำนวณเทียบเกณฑ์ให้แพทย์ยืนยันหรือปรับขนาดยาอัตโนมัติ
+                      </span>
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                        {selectedDrugs.map((drugName) => {
+                          const draft = initialDoses[drugName] || makeDefaultDoseDraft(drugName);
+                          return (
+                            <div
+                              key={drugName}
+                              style={{
+                                background: 'var(--bg-muted)',
+                                border: '1px solid var(--border-subtle)',
+                                borderRadius: 'var(--radius-sm)',
+                                padding: '10px 12px',
+                              }}
+                            >
+                              <div
+                                style={{
+                                  fontWeight: 700,
+                                  fontSize: '0.86rem',
+                                  color: 'var(--brand-primary)',
+                                  marginBottom: 8,
+                                }}
+                              >
+                                {drugName}
+                              </div>
+                              <div className="form-grid" style={{ gap: 8 }}>
+                                <div className="field col-4">
+                                  <label style={{ fontSize: '0.78rem' }}>ขนาดยาต่อครั้ง</label>
+                                  <div style={{ display: 'flex', gap: 6 }}>
+                                    <input
+                                      className="input"
+                                      type="number"
+                                      step="any"
+                                      min="0"
+                                      placeholder="เช่น 1, 500"
+                                      value={draft.dose_value}
+                                      onChange={(e) =>
+                                        updateInitialDose(drugName, { dose_value: e.target.value })
+                                      }
+                                    />
+                                    <select
+                                      className="select"
+                                      style={{ width: 74, flexShrink: 0 }}
+                                      value={draft.dose_unit}
+                                      onChange={(e) =>
+                                        updateInitialDose(drugName, {
+                                          dose_unit: e.target.value as DoseUnit,
+                                        })
+                                      }
+                                    >
+                                      <option value="mg">mg</option>
+                                      <option value="g">g</option>
+                                    </select>
+                                  </div>
+                                </div>
+
+                                <div className="field col-3">
+                                  <label style={{ fontSize: '0.78rem' }}>Route</label>
+                                  <select
+                                    className="select"
+                                    value={draft.route}
+                                    onChange={(e) =>
+                                      updateInitialDose(drugName, {
+                                        route: e.target.value as DrugRoute,
+                                      })
+                                    }
+                                  >
+                                    <option value="IV">IV</option>
+                                    <option value="PO">PO</option>
+                                    <option value="NB">NB</option>
+                                  </select>
+                                </div>
+
+                                <div className="field col-3">
+                                  <label style={{ fontSize: '0.78rem' }}>Interval</label>
+                                  <select
+                                    className="select"
+                                    value={draft.interval}
+                                    onChange={(e) =>
+                                      updateInitialDose(drugName, { interval: e.target.value })
+                                    }
+                                  >
+                                    <option value="">-- เลือก --</option>
+                                    {INTERVAL_OPTIONS.map((o) => (
+                                      <option key={o.value} value={o.value}>
+                                        {o.value}
+                                      </option>
+                                    ))}
+                                  </select>
+                                </div>
+
+                                <div className="field col-2">
+                                  <label style={{ fontSize: '0.78rem' }}>Loading</label>
+                                  <input
+                                    className="input"
+                                    type="text"
+                                    placeholder="เช่น 1 g"
+                                    value={draft.loading_dose}
+                                    onChange={(e) =>
+                                      updateInitialDose(drugName, {
+                                        loading_dose: e.target.value,
+                                      })
+                                    }
+                                  />
+                                </div>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
 
                   <div className="field col-12">
                     <label htmlFor="create-doctor">

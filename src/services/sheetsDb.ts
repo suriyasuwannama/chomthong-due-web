@@ -6,6 +6,7 @@ import type {
   DeEscalateConfirmReason,
   DeEscalateRecord,
   DialysisType,
+  DoseDecision,
   DoseRuleRecord,
   DoseStatus,
   DoseUnit,
@@ -116,6 +117,17 @@ export function serializeDue(d: DueRecord): string[] {
     d.filled_at,
     d.updated_by,
     d.updated_at,
+    d.initial_dose_value || '',
+    d.initial_dose_unit || '',
+    d.initial_route || '',
+    d.initial_interval || '',
+    d.initial_loading_dose || '',
+    d.initial_daily_dose_mg || '',
+    d.initial_dose_status || '',
+    d.dose_decision || '',
+    d.dose_decision_note || '',
+    d.dose_ack_by || '',
+    d.dose_ack_at || '',
   ];
 }
 
@@ -280,6 +292,17 @@ function parseDues(rows: string[][]): DueRecord[] {
       filled_at: (r[47] || '').trim(),
       updated_by: (r[48] || '').trim(),
       updated_at: (r[49] || '').trim(),
+      initial_dose_value: (r[50] || '').trim(),
+      initial_dose_unit: ((r[51] || r[25] || 'mg').trim() as DoseUnit),
+      initial_route: ((r[52] || r[28] || 'IV').trim() as DrugRoute),
+      initial_interval: (r[53] || '').trim(),
+      initial_loading_dose: (r[54] || '').trim(),
+      initial_daily_dose_mg: (r[55] || '').trim(),
+      initial_dose_status: ((r[56] || '').trim() as DoseStatus),
+      dose_decision: ((r[57] || '').trim() as DoseDecision),
+      dose_decision_note: (r[58] || '').trim(),
+      dose_ack_by: (r[59] || '').trim(),
+      dose_ack_at: (r[60] || '').trim(),
     });
     return acc;
   }, []);

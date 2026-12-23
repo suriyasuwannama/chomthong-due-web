@@ -522,6 +522,7 @@ a:hover {
 .col-6 { grid-column: span 6; }
 .col-4 { grid-column: span 4; }
 .col-3 { grid-column: span 3; }
+.col-2 { grid-column: span 2; }
 
 .field {
   display: flex;
@@ -1077,7 +1078,8 @@ input[type='date'].input {
   }
 
   .col-4,
-  .col-3 {
+  .col-3,
+  .col-2 {
     grid-column: span 6;
   }
 
@@ -1124,7 +1126,8 @@ input[type='date'].input {
   .col-8,
   .col-6,
   .col-4,
-  .col-3 {
+  .col-3,
+  .col-2 {
     grid-column: span 12;
   }
 
