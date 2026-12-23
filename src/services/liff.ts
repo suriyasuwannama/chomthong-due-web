@@ -85,16 +85,15 @@ export async function initializeLiff(options?: {
     }
 
     const idToken = liff.getIDToken();
+    // Read displayName & picture synchronously from decoded ID token (0ms vs extra LINE API network round-trip)
     let displayName = '';
     let pictureUrl = '';
     try {
-      const profile = await liff.getProfile();
-      displayName = profile.displayName || '';
-      pictureUrl = profile.pictureUrl || '';
-    } catch {
       const decoded = liff.getDecodedIDToken();
       displayName = decoded?.name || '';
       pictureUrl = decoded?.picture || '';
+    } catch {
+      // ignore decode error
     }
 
     return {

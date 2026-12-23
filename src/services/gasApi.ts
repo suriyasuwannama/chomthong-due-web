@@ -114,18 +114,25 @@ export async function callGasApi<T extends GasResponseBase>(
 export async function loginWithEmailPassword(
   email: string,
   password: string
-): Promise<{ token: string; user: UserRecord }> {
-  const res = await callGasApi<GasResponseBase & { token: string; user: UserRecord }>(
+): Promise<{ token: string; user: UserRecord; tables?: Record<string, string[][]> }> {
+  const res = await callGasApi<
+    GasResponseBase & {
+      token: string;
+      user: UserRecord;
+      tables?: Record<string, string[][]>;
+    }
+  >(
     {
       action: 'login',
       email: email.trim(),
       password,
+      includeBootstrap: true,
     },
     { requireAuth: false }
   );
   sessionToken = res.token;
   sessionUser = res.user;
-  return { token: res.token, user: res.user };
+  return { token: res.token, user: res.user, tables: res.tables };
 }
 
 export async function logoutSession(): Promise<void> {
@@ -162,27 +169,33 @@ async function postGasRaw<T extends GasResponseBase>(
 }
 
 export type LiffLoginResult =
-  | { status: 'ok'; token: string; user: UserRecord }
+  | { status: 'ok'; token: string; user: UserRecord; tables?: Record<string, string[][]> }
   | { status: 'not_linked'; lineUserId: string; lineDisplayName: string }
   | { status: 'pending_approval'; user: UserRecord; message: string };
 
-export async function loginWithLiff(idToken: string): Promise<LiffLoginResult> {
+export async function loginWithLiff(
+  idToken: string,
+  options?: { forceFreshUsers?: boolean }
+): Promise<LiffLoginResult> {
   const json = await postGasRaw<
     GasResponseBase & {
       token?: string;
       user?: UserRecord;
+      tables?: Record<string, string[][]>;
       lineUserId?: string;
       lineDisplayName?: string;
     }
   >({
     action: 'liffLogin',
     idToken,
+    includeBootstrap: true,
+    forceFreshUsers: Boolean(options?.forceFreshUsers),
   });
 
   if (json.ok && json.token && json.user) {
     sessionToken = json.token;
     sessionUser = json.user;
-    return { status: 'ok', token: json.token, user: json.user };
+    return { status: 'ok', token: json.token, user: json.user, tables: json.tables };
   }
 
   if (json.code === 'LINE_NOT_LINKED') {
@@ -231,15 +244,26 @@ export async function bindWithLiff(params: {
   idToken: string;
   identifier: string;
   password: string;
-}): Promise<{ token?: string; user: UserRecord; pendingApproval?: boolean }> {
+}): Promise<{
+  token?: string;
+  user: UserRecord;
+  tables?: Record<string, string[][]>;
+  pendingApproval?: boolean;
+}> {
   const res = await callGasApi<
-    GasResponseBase & { token?: string; user: UserRecord; pendingApproval?: boolean }
+    GasResponseBase & {
+      token?: string;
+      user: UserRecord;
+      tables?: Record<string, string[][]>;
+      pendingApproval?: boolean;
+    }
   >(
     {
       action: 'liffBind',
       idToken: params.idToken,
       identifier: params.identifier.trim(),
       password: params.password,
+      includeBootstrap: true,
     },
     { requireAuth: false }
   );
@@ -247,7 +271,12 @@ export async function bindWithLiff(params: {
     sessionToken = res.token;
     sessionUser = res.user;
   }
-  return { token: res.token, user: res.user, pendingApproval: res.pendingApproval };
+  return {
+    token: res.token,
+    user: res.user,
+    tables: res.tables,
+    pendingApproval: res.pendingApproval,
+  };
 }
 
 export async function sendTestLineToUser(

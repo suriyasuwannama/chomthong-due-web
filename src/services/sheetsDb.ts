@@ -525,6 +525,23 @@ function parseConsults(rows: string[][]): ConsultRecord[] {
   }, []);
 }
 
+export function parseDatabaseTables(
+  t: Record<string, string[][]>
+): DatabaseSnapshot {
+  return {
+    users: parseUsers(t.Users || []),
+    patients: parsePatients(t.Patients || []),
+    dues: parseDues(t.DUE || []),
+    cultures: parseCultures(t.Cultures || []),
+    organisms: parseOrganisms(t.Organisms || []),
+    indicationOptions: parseIndicationOptions(t.IndicationOptions || []),
+    doseRules: parseDoseRules(t.DoseRules || []),
+    deEscalates: parseDeEscalates(t.DeEscalate || []),
+    continuations: parseContinuations(t.Continuation || []),
+    consults: parseConsults(t.Consults || []),
+  };
+}
+
 /**
  * Loads role-scoped database snapshot from Apps Script backend in a single request.
  */
@@ -539,21 +556,9 @@ export async function loadAllDatabaseTabs(): Promise<{
     }
   >({ action: 'bootstrap' });
 
-  const t = res.tables;
   return {
     user: res.user,
-    snapshot: {
-      users: parseUsers(t.Users || []),
-      patients: parsePatients(t.Patients || []),
-      dues: parseDues(t.DUE || []),
-      cultures: parseCultures(t.Cultures || []),
-      organisms: parseOrganisms(t.Organisms || []),
-      indicationOptions: parseIndicationOptions(t.IndicationOptions || []),
-      doseRules: parseDoseRules(t.DoseRules || []),
-      deEscalates: parseDeEscalates(t.DeEscalate || []),
-      continuations: parseContinuations(t.Continuation || []),
-      consults: parseConsults(t.Consults || []),
-    },
+    snapshot: parseDatabaseTables(res.tables || {}),
   };
 }
 

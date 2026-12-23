@@ -17,7 +17,10 @@ interface LiffRegisterViewProps {
   lineDisplayName: string;
   linePictureUrl?: string;
   pendingUser?: UserRecord | null;
-  onAuthenticated: () => Promise<void>;
+  onAuthenticated: (payload?: {
+    user: UserRecord;
+    tables?: Record<string, string[][]>;
+  }) => Promise<void>;
   onRecheckStatus: () => Promise<void>;
   onGoToStandardLogin: () => void;
 }
@@ -96,7 +99,7 @@ export function LiffRegisterView({
       if (res.pendingApproval) {
         setPendingUser(res.user);
       } else {
-        await onAuthenticated();
+        await onAuthenticated({ user: res.user, tables: res.tables });
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));

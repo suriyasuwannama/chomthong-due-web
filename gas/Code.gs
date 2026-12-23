@@ -14,8 +14,9 @@
 
 const SPREADSHEET_ID = '1npsfhQj-XztkkWlg32NCo0ztpJWUYS8t86vC9omD-L8';
 const SESSION_TTL_SECONDS = 21600; // 6 ชั่วโมง (ค่าสูงสุดของ CacheService)
-const MASTER_CACHE_TTL_SECONDS = 300; // แคช Master Data 5 นาที
+const MASTER_CACHE_TTL_SECONDS = 1800; // แคช Master Data แยกแท็บ 30 นาที
 const PATIENT_CACHE_TTL_SECONDS = 21600; // แคชข้อมูลผู้ป่วยที่ถูกใช้งาน 6 ชั่วโมง
+const USERS_CACHE_TTL_SECONDS = 180; // แคชรายชื่อผู้ใช้งาน 3 นาที (ล้างแคชทันทีเมื่อมีการแก้ไข)
 
 const TABS = {
   USERS: 'Users',
@@ -63,7 +64,7 @@ function doGet() {
   return jsonOut_({
     ok: true,
     service: 'Chomthong Hospital DUE Backend API',
-    version: '2.4',
+    version: '2.5',
     spreadsheetId: SPREADSHEET_ID,
   });
 }
@@ -87,7 +88,7 @@ function doPost(e) {
     const action = String(body.action || '').trim();
 
     if (action === 'ping') {
-      return jsonOut_({ ok: true, service: 'Chomthong Hospital DUE Backend API', version: '2.4' });
+      return jsonOut_({ ok: true, service: 'Chomthong Hospital DUE Backend API', version: '2.5' });
     }
     if (action === 'login') {
       return jsonOut_(handleLogin_(body));
@@ -216,7 +217,27 @@ function verifySession_(token) {
  * โครงสร้างแท็บ Users (รองรับทั้ง 7 คอลัมน์ที่มี password ที่คอลัมน์ C):
  * A: user_id | B: email | C: password | D: name | E: role | F: line_id | G: active
  */
-function readUsersInternal_() {
+function invalidateUsersCache_() {
+  try {
+    CacheService.getScriptCache().remove('due_users_v1');
+  } catch (err) {
+    // ignore
+  }
+}
+
+function readUsersInternal_(bypassCache) {
+  const cache = CacheService.getScriptCache();
+  if (!bypassCache) {
+    const cached = cache.get('due_users_v1');
+    if (cached) {
+      try {
+        return JSON.parse(cached);
+      } catch (err) {
+        // fall through
+      }
+    }
+  }
+
   const sheet = getSpreadsheet_().getSheetByName(TABS.USERS);
   if (!sheet) throw new Error('ไม่พบแท็บ Users ใน Google Sheet');
   const values = sheet.getDataRange().getDisplayValues();
@@ -249,6 +270,15 @@ function readUsersInternal_() {
       line_id: lineId,
       active: activeStr !== 'FALSE',
     });
+  }
+
+  try {
+    const serialized = JSON.stringify(list);
+    if (serialized.length < 95000) {
+      cache.put('due_users_v1', serialized, USERS_CACHE_TTL_SECONDS);
+    }
+  } catch (err) {
+    // ignore cache overflow
   }
   return list;
 }
@@ -287,6 +317,7 @@ function handleLogin_(body) {
       if (lock.tryLock(5000)) {
         const sheet = getSpreadsheet_().getSheetByName(TABS.USERS);
         sheet.getRange(matched.rowIndex, 3).setNumberFormat('@').setValue(hashPassword_(password));
+        invalidateUsersCache_();
         lock.releaseLock();
       }
     } catch (upgradeErr) {
@@ -310,11 +341,19 @@ function handleLogin_(body) {
     SESSION_TTL_SECONDS
   );
 
-  return {
+  const response = {
     ok: true,
     token: token,
     user: publicUser,
   };
+
+  // รวมข้อมูล bootstrap กลับไปในรอบเดียว ลดเวลารอ HTTP 2 รอบเหลือ 1 รอบ
+  if (body.includeBootstrap) {
+    const boot = handleBootstrap_(publicUser, users);
+    response.tables = boot.tables;
+  }
+
+  return response;
 }
 
 function handleLogout_(body) {
@@ -332,9 +371,8 @@ function readTabDisplayValues_(tabName) {
   return sheet.getDataRange().getDisplayValues();
 }
 
-function getCachedMasterData_() {
-  const cache = CacheService.getScriptCache();
-  const cached = cache.get('due_master_v1');
+function readCachedTab_(cache, cacheKey, tabName) {
+  const cached = cache.get(cacheKey);
   if (cached) {
     try {
       return JSON.parse(cached);
@@ -342,24 +380,38 @@ function getCachedMasterData_() {
       // fall through
     }
   }
-  const data = {
-    Organisms: readTabDisplayValues_(TABS.ORGANISMS),
-    IndicationOptions: readTabDisplayValues_(TABS.INDICATIONS),
-    DoseRules: readTabDisplayValues_(TABS.DOSE_RULES),
-  };
+  const rows = readTabDisplayValues_(tabName);
   try {
-    const serialized = JSON.stringify(data);
+    const serialized = JSON.stringify(rows);
     if (serialized.length < 95000) {
-      cache.put('due_master_v1', serialized, MASTER_CACHE_TTL_SECONDS);
+      cache.put(cacheKey, serialized, MASTER_CACHE_TTL_SECONDS);
     }
   } catch (err) {
     // ignore cache overflow
   }
-  return data;
+  return rows;
+}
+
+function getCachedMasterData_() {
+  const cache = CacheService.getScriptCache();
+  return {
+    Organisms: readCachedTab_(cache, 'due_master_org_v2', TABS.ORGANISMS),
+    IndicationOptions: readCachedTab_(cache, 'due_master_ind_v2', TABS.INDICATIONS),
+    DoseRules: readCachedTab_(cache, 'due_master_dose_v2', TABS.DOSE_RULES),
+  };
 }
 
 function invalidateMasterCache_() {
-  CacheService.getScriptCache().remove('due_master_v1');
+  try {
+    CacheService.getScriptCache().removeAll([
+      'due_master_v1',
+      'due_master_org_v2',
+      'due_master_ind_v2',
+      'due_master_dose_v2',
+    ]);
+  } catch (err) {
+    // ignore
+  }
 }
 
 /* ==================== Fast Patient Lookup & Cache (supports 330K+ rows) ==================== */
@@ -521,10 +573,10 @@ function handleLookupPatient_(session, body) {
   };
 }
 
-function handleBootstrap_(session) {
+function handleBootstrap_(session, preloadedUsers) {
   const isDoctor = session.role === 'doctor';
   const isApprover = session.role === 'approver';
-  const allUsers = readUsersInternal_();
+  const allUsers = preloadedUsers || readUsersInternal_();
 
   // NEVER send password column to client!
   const usersRows = [['user_id', 'email', 'name', 'role', 'line_id', 'active']];
@@ -995,7 +1047,7 @@ function handleCreateUser_(session, body) {
   const lock = LockService.getScriptLock();
   lock.waitLock(15000);
   try {
-    const existing = readUsersInternal_();
+    const existing = readUsersInternal_(true);
     if (existing.some(function (x) { return x.user_id === userId || x.email === email; })) {
       throw new Error('รหัสผู้ใช้หรืออีเมลนี้มีอยู่ในระบบแล้ว');
     }
@@ -1010,6 +1062,7 @@ function handleCreateUser_(session, body) {
       lineId,
       active ? 'TRUE' : 'FALSE',
     ]);
+    invalidateUsersCache_();
     return { ok: true };
   } finally {
     lock.releaseLock();
@@ -1026,7 +1079,7 @@ function handleUpdateUser_(session, body) {
   const lock = LockService.getScriptLock();
   lock.waitLock(15000);
   try {
-    const existing = readUsersInternal_();
+    const existing = readUsersInternal_(true);
     const found = existing.find(function (x) { return x.user_id === userId; });
     if (!found) throw new Error('ไม่พบผู้ใช้งาน ' + userId);
 
@@ -1047,6 +1100,7 @@ function handleUpdateUser_(session, body) {
       newLineId,
       newActive ? 'TRUE' : 'FALSE',
     ]);
+    invalidateUsersCache_();
 
     // หากเภสัชกรเพิ่งกดอนุมัติบัญชีที่ลงทะเบียนผ่าน LINE (FALSE -> TRUE) ให้แจ้งเตือนเจ้าตัวทาง LINE 1 ครั้ง
     if (!found.active && newActive && newLineId && newLineId.indexOf('U') === 0) {
@@ -1123,6 +1177,17 @@ function verifyLineIdToken_(idToken) {
   if (!tokenStr) {
     throw new Error('ไม่พบ LINE ID Token กรุณาเปิดผ่านมินิแอปใน LINE ใหม่อีกครั้ง');
   }
+  const cache = CacheService.getScriptCache();
+  const cacheKey = 'line_idt_' + sha256Hex_(tokenStr).slice(0, 32);
+  const cached = cache.get(cacheKey);
+  if (cached) {
+    try {
+      return JSON.parse(cached);
+    } catch (err) {
+      // fall through
+    }
+  }
+
   const channelId = getLineProp_('LINE_LOGIN_CHANNEL_ID', '2013390469');
   const res = UrlFetchApp.fetch('https://api.line.me/oauth2/v2.1/verify', {
     method: 'post',
@@ -1139,11 +1204,17 @@ function verifyLineIdToken_(idToken) {
       'ไม่สามารถยืนยันตัวตนกับ LINE ได้ (' + (data.error_description || data.error || code) + ')'
     );
   }
-  return {
+  const verified = {
     sub: String(data.sub).trim(),
     name: String(data.name || '').trim(),
     picture: String(data.picture || '').trim(),
   };
+  try {
+    cache.put(cacheKey, JSON.stringify(verified), 900);
+  } catch (err) {
+    // ignore
+  }
+  return verified;
 }
 
 function generateNextUserId_(role, existingUsers) {
@@ -1165,10 +1236,10 @@ function generateNextUserId_(role, existingUsers) {
   return prefix + '-' + padded;
 }
 
-/** Auto-Login ผ่าน LINE LIFF ID Token */
+/** Auto-Login ผ่าน LINE LIFF ID Token (รองรับ includeBootstrap เพื่อจบใน 1 รอบ) */
 function handleLiffLogin_(body) {
   const verified = verifyLineIdToken_(body.idToken);
-  const users = readUsersInternal_();
+  const users = readUsersInternal_(Boolean(body.forceFreshUsers));
   const matched = users.find(function (u) {
     return u.line_id && u.line_id === verified.sub;
   });
@@ -1202,7 +1273,12 @@ function handleLiffLogin_(body) {
   }
 
   const sess = createSessionForUser_(matched);
-  return { ok: true, token: sess.token, user: sess.user };
+  const response = { ok: true, token: sess.token, user: sess.user };
+  if (body.includeBootstrap) {
+    const boot = handleBootstrap_(sess.user, users);
+    response.tables = boot.tables;
+  }
+  return response;
 }
 
 /** ลงทะเบียนผู้ใช้งานใหม่ผ่าน LINE LIFF (รัน user_id อัตโนมัติ + active=FALSE รอเภสัชกรอนุมัติ) */
@@ -1226,7 +1302,7 @@ function handleLiffRegister_(body) {
   const lock = LockService.getScriptLock();
   lock.waitLock(15000);
   try {
-    const existing = readUsersInternal_();
+    const existing = readUsersInternal_(true);
     const alreadyLine = existing.find(function (u) {
       return u.line_id && u.line_id === verified.sub;
     });
@@ -1256,6 +1332,7 @@ function handleLiffRegister_(body) {
       verified.sub,
       'FALSE',
     ]);
+    invalidateUsersCache_();
 
     return {
       ok: true,
@@ -1287,7 +1364,7 @@ function handleLiffBind_(body) {
   const lock = LockService.getScriptLock();
   lock.waitLock(15000);
   try {
-    const existing = readUsersInternal_();
+    const existing = readUsersInternal_(true);
     const matched = existing.find(function (u) {
       return u.email === identifier || u.user_id.toLowerCase() === identifier;
     });
@@ -1320,6 +1397,7 @@ function handleLiffBind_(body) {
       verified.sub,
       matched.active ? 'TRUE' : 'FALSE',
     ]);
+    invalidateUsersCache_();
 
     const updatedUser = {
       user_id: matched.user_id,
@@ -1335,7 +1413,12 @@ function handleLiffBind_(body) {
     }
 
     const sess = createSessionForUser_(updatedUser);
-    return { ok: true, token: sess.token, user: sess.user };
+    const response = { ok: true, token: sess.token, user: sess.user };
+    if (body.includeBootstrap) {
+      const boot = handleBootstrap_(sess.user, existing);
+      response.tables = boot.tables;
+    }
+    return response;
   } finally {
     lock.releaseLock();
   }
@@ -1779,6 +1862,20 @@ function buildDailyPendingFlex_(user, summary, todayStr) {
     });
   }
 
+  if (isPharmacist) {
+    actionButtons.unshift({
+      type: 'button',
+      style: 'primary',
+      height: 'sm',
+      color: '#0d9488',
+      action: {
+        type: 'uri',
+        label: '+ สร้างใบ DUE ใหม่ (เภสัชกร)',
+        uri: liffBase + '?quick=create-due',
+      },
+    });
+  }
+
   if (actionButtons.length === 0) {
     actionButtons.push({
       type: 'button',
@@ -1921,6 +2018,7 @@ function handleLineWebhook_(body) {
         text.indexOf('เช็ก') !== -1 ||
         text.indexOf('งาน') !== -1 ||
         text.indexOf('ค้าง') !== -1 ||
+        text.indexOf('สร้าง') !== -1 ||
         text.indexOf('pending') !== -1 ||
         text.indexOf('due') !== -1 ||
         text.indexOf('สรุป') !== -1 ||
@@ -1931,7 +2029,7 @@ function handleLineWebhook_(body) {
       if (isCheckCmd) {
         if (!dataset) dataset = loadNotificationDataset_();
         var sum = computePendingSummaryForUser_(matchedUser, dataset);
-        if (sum.total === 0) {
+        if (sum.total === 0 && matchedUser.role !== 'pharmacist') {
           lineApiPost_('reply', {
             replyToken: ev.replyToken,
             messages: [
@@ -1961,7 +2059,9 @@ function handleLineWebhook_(body) {
                 matchedUser.name +
                 ' (' +
                 matchedUser.user_id +
-                ')\nพิมพ์ "เช็คงาน" เพื่อดูรายการใบ DUE ค้างล่าสุดได้ตลอดเวลาครับ (ฟรี ไม่เสียโควตา)',
+                ')\nพิมพ์ "เช็คงาน"' +
+                (matchedUser.role === 'pharmacist' ? ' หรือ "สร้าง DUE"' : '') +
+                ' เพื่อเปิดมินิแอปได้ตลอดเวลาครับ (ฟรี ไม่เสียโควตา)',
             },
           ],
         });

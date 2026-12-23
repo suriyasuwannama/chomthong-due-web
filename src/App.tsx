@@ -37,7 +37,7 @@ import {
   logoutSession,
 } from './services/gasApi';
 import { initializeLiff, isLiffLaunchUrl, triggerLiffLogin } from './services/liff';
-import { loadAllDatabaseTabs } from './services/sheetsDb';
+import { loadAllDatabaseTabs, parseDatabaseTables } from './services/sheetsDb';
 import type { DatabaseSnapshot, PendingMutation, UserRecord } from './types/due';
 import { isOverdue, needsPharmacistDoseAck } from './utils/clinical';
 
@@ -53,6 +53,7 @@ type RouteTab =
   | 'liff-register';
 
 const VALID_QUICK_SECTIONS: QuickSection[] = [
+  'create-due',
   'due',
   'de-escalate',
   'continuation',
@@ -189,53 +190,64 @@ export default function App() {
     }
   }, []);
 
-  const runLiffAutoAuth = useCallback(async () => {
-    const ctx = await initializeLiff({ autoLogin: true });
-    // Re-parse route after liff.init() because LIFF restores liff.state into window.location.search
-    const resolvedRoute = parseLocationRoute();
-    setRoute(resolvedRoute);
+  const runLiffAutoAuth = useCallback(
+    async (forceFreshUsers = false) => {
+      const ctx = await initializeLiff({ autoLogin: true });
+      // Re-parse route after liff.init() because LIFF restores liff.state into window.location.search
+      const resolvedRoute = parseLocationRoute();
+      setRoute(resolvedRoute);
 
-    if (ctx.error) {
-      setLiffError(ctx.error);
-      setLiffMode('error');
-      return;
-    }
-    if (!ctx.ready || !ctx.loggedIn || !ctx.idToken) {
-      // Waiting for liff.login redirect
-      return;
-    }
-
-    setLiffIdToken(ctx.idToken);
-    setLiffProfile({ displayName: ctx.displayName, pictureUrl: ctx.pictureUrl });
-
-    try {
-      const res = await loginWithLiff(ctx.idToken);
-      if (res.status === 'ok') {
-        setLiffPendingUser(null);
-        setLiffMode('ready');
-        setCurrentUser(res.user);
-        if (resolvedRoute.tab === 'liff-register') {
-          setRoute({ tab: 'quick', dueId: null, quickSection: 'due' });
-        }
-        await refreshData();
-      } else if (res.status === 'not_linked') {
-        setLiffPendingUser(null);
-        setLiffMode('register');
-      } else if (res.status === 'pending_approval') {
-        setLiffPendingUser(res.user);
-        setLiffMode('pending_approval');
+      if (ctx.error) {
+        setLiffError(ctx.error);
+        setLiffMode('error');
+        return;
       }
-    } catch (err) {
-      setLiffError(err instanceof Error ? err.message : String(err));
-      setLiffMode('error');
-    }
-  }, [refreshData]);
+      if (!ctx.ready || !ctx.loggedIn || !ctx.idToken) {
+        // Waiting for liff.login redirect
+        return;
+      }
+
+      setLiffIdToken(ctx.idToken);
+      setLiffProfile({ displayName: ctx.displayName, pictureUrl: ctx.pictureUrl });
+
+      try {
+        const res = await loginWithLiff(ctx.idToken, { forceFreshUsers });
+        if (res.status === 'ok') {
+          setLiffPendingUser(null);
+          setLiffMode('ready');
+          setCurrentUser(res.user);
+          if (resolvedRoute.tab === 'liff-register') {
+            setRoute({
+              tab: 'quick',
+              dueId: null,
+              quickSection: res.user.role === 'pharmacist' ? 'create-due' : 'due',
+            });
+          }
+          if (res.tables) {
+            setDb(parseDatabaseTables(res.tables));
+          } else {
+            await refreshData();
+          }
+        } else if (res.status === 'not_linked') {
+          setLiffPendingUser(null);
+          setLiffMode('register');
+        } else if (res.status === 'pending_approval') {
+          setLiffPendingUser(res.user);
+          setLiffMode('pending_approval');
+        }
+      } catch (err) {
+        setLiffError(err instanceof Error ? err.message : String(err));
+        setLiffMode('error');
+      }
+    },
+    [refreshData]
+  );
 
   useEffect(() => {
     if (!isLiffLaunchUrl() || getSessionToken()) return;
     let active = true;
     void (async () => {
-      if (active) await runLiffAutoAuth();
+      if (active) await runLiffAutoAuth(false);
     })();
     return () => {
       active = false;
@@ -246,10 +258,15 @@ export default function App() {
     setLoading(true);
     setError(null);
     try {
-      const { user } = await loginWithEmailPassword(email, password);
+      const { user, tables } = await loginWithEmailPassword(email, password);
       setCurrentUser(user);
       setLiffMode('idle');
-      await refreshData();
+      if (tables) {
+        setDb(parseDatabaseTables(tables));
+        setLoading(false);
+      } else {
+        await refreshData();
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       clearSession();
@@ -422,14 +439,23 @@ export default function App() {
           lineDisplayName={liffProfile.displayName}
           linePictureUrl={liffProfile.pictureUrl}
           pendingUser={liffPendingUser}
-          onAuthenticated={async () => {
+          onAuthenticated={async (payload) => {
             setLiffMode('ready');
+            const targetSec: QuickSection =
+              payload?.user.role === 'pharmacist' ? 'create-due' : 'due';
             setRoute((prev) =>
-              prev.tab === 'liff-register' ? { tab: 'quick', dueId: null, quickSection: 'due' } : prev
+              prev.tab === 'liff-register'
+                ? { tab: 'quick', dueId: null, quickSection: targetSec }
+                : prev
             );
-            await refreshData();
+            if (payload?.user && payload.tables) {
+              setCurrentUser(payload.user);
+              setDb(parseDatabaseTables(payload.tables));
+            } else {
+              await refreshData();
+            }
           }}
-          onRecheckStatus={runLiffAutoAuth}
+          onRecheckStatus={() => runLiffAutoAuth(true)}
           onGoToStandardLogin={() => {
             setLiffMode('idle');
             navigate('due');

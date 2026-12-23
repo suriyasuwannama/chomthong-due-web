@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   ClipboardCheck,
   ExternalLink,
+  FilePlus2,
   FileText,
   MessageSquare,
   RefreshCw,
@@ -16,6 +17,7 @@ import {
   ThumbsUp,
 } from 'lucide-react';
 import { useMemo, useState } from 'react';
+import { QuickCreateDueForm } from './QuickCreateDueForm';
 import {
   appendSheetRows,
   serializeConsult,
@@ -74,7 +76,13 @@ import {
   todayBkk,
 } from '../utils/clinical';
 
-export type QuickSection = 'due' | 'de-escalate' | 'continuation' | 'consults' | 'approvals';
+export type QuickSection =
+  | 'create-due'
+  | 'due'
+  | 'de-escalate'
+  | 'continuation'
+  | 'consults'
+  | 'approvals';
 
 interface QuickDoctorViewProps {
   section: QuickSection;
@@ -1893,6 +1901,16 @@ export function QuickDoctorView({
     icon: React.ReactNode;
     urgent?: boolean;
   }> = [
+    ...(isPharmacist
+      ? [
+          {
+            id: 'create-due' as QuickSection,
+            label: '+ สร้าง DUE',
+            count: 0,
+            icon: <FilePlus2 size={15} />,
+          },
+        ]
+      : []),
     {
       id: 'due',
       label: 'DUE หลัก',
@@ -2029,6 +2047,14 @@ export function QuickDoctorView({
 
       {/* Main Compact Mobile Content */}
       <main style={{ maxWidth: 680, margin: '0 auto', padding: '12px' }}>
+        {section === 'create-due' && isPharmacist && (
+          <QuickCreateDueForm
+            db={db}
+            currentUser={currentUser}
+            onRequestMutation={onRequestMutation}
+          />
+        )}
+        {section === 'create-due' && !isPharmacist && renderDueList()}
         {section === 'due' && renderDueList()}
         {section === 'de-escalate' && renderDeEscalateQuick()}
         {section === 'continuation' && renderContinuationQuick()}
