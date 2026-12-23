@@ -321,6 +321,75 @@ export interface DueRecord {
   updated_at: string;
 }
 
+// Hospital antimicrobials from AMASS dictionary_for_drug_data.xlsx (Chomthong Hospital)
+export const HOSPITAL_ANTIMICROBIALS: Array<{
+  name: string;
+  category: 'Antibiotic' | 'Antifungal';
+}> = [
+  // Antibiotics (51)
+  { name: 'Amikacin', category: 'Antibiotic' },
+  { name: 'Amoxicillin', category: 'Antibiotic' },
+  { name: 'Amoxicillin/Clavulanic acid (Augmentin)', category: 'Antibiotic' },
+  { name: 'Ampicillin', category: 'Antibiotic' },
+  { name: 'Ampicillin/Sulbactam', category: 'Antibiotic' },
+  { name: 'Azithromycin', category: 'Antibiotic' },
+  { name: 'Benzylpenicillin', category: 'Antibiotic' },
+  { name: 'Cefazolin', category: 'Antibiotic' },
+  { name: 'Cefditoren', category: 'Antibiotic' },
+  { name: 'Cefixime', category: 'Antibiotic' },
+  { name: 'Cefoperazone', category: 'Antibiotic' },
+  { name: 'Cefoperazone/Sulbactam (Sulperazone)', category: 'Antibiotic' },
+  { name: 'Cefotaxime', category: 'Antibiotic' },
+  { name: 'Cefoxitin', category: 'Antibiotic' },
+  { name: 'Ceftazidime', category: 'Antibiotic' },
+  { name: 'Ceftolozane/Tazobactam', category: 'Antibiotic' },
+  { name: 'Ceftriaxone', category: 'Antibiotic' },
+  { name: 'Chloramphenicol', category: 'Antibiotic' },
+  { name: 'Chlortetracycline', category: 'Antibiotic' },
+  { name: 'Ciprofloxacin', category: 'Antibiotic' },
+  { name: 'Clarithromycin', category: 'Antibiotic' },
+  { name: 'Clindamycin', category: 'Antibiotic' },
+  { name: 'Cloxacillin', category: 'Antibiotic' },
+  { name: 'Colistin', category: 'Antibiotic' },
+  { name: 'Co-trimoxazole (TMP/SMX)', category: 'Antibiotic' },
+  { name: 'Dicloxacillin', category: 'Antibiotic' },
+  { name: 'Doripenem', category: 'Antibiotic' },
+  { name: 'Doxycycline', category: 'Antibiotic' },
+  { name: 'Ertapenem', category: 'Antibiotic' },
+  { name: 'Erythromycin', category: 'Antibiotic' },
+  { name: 'Fosfomycin', category: 'Antibiotic' },
+  { name: 'Gentamicin', category: 'Antibiotic' },
+  { name: 'Imipenem/Cilastatin', category: 'Antibiotic' },
+  { name: 'Levofloxacin', category: 'Antibiotic' },
+  { name: 'Linezolid', category: 'Antibiotic' },
+  { name: 'Meropenem', category: 'Antibiotic' },
+  { name: 'Metronidazole', category: 'Antibiotic' },
+  { name: 'Moxifloxacin', category: 'Antibiotic' },
+  { name: 'Nitrofurantoin', category: 'Antibiotic' },
+  { name: 'Norfloxacin', category: 'Antibiotic' },
+  { name: 'Ofloxacin', category: 'Antibiotic' },
+  { name: 'Phenoxymethylpenicillin', category: 'Antibiotic' },
+  { name: 'Piperacillin', category: 'Antibiotic' },
+  { name: 'Piperacillin/Tazobactam (Tazocin)', category: 'Antibiotic' },
+  { name: 'Rifampicin', category: 'Antibiotic' },
+  { name: 'Roxithromycin', category: 'Antibiotic' },
+  { name: 'Streptomycin', category: 'Antibiotic' },
+  { name: 'Sulbactam', category: 'Antibiotic' },
+  { name: 'Sulfadiazine', category: 'Antibiotic' },
+  { name: 'Tetracycline', category: 'Antibiotic' },
+  { name: 'Tigecycline', category: 'Antibiotic' },
+  { name: 'Vancomycin', category: 'Antibiotic' },
+  // Antifungals (8)
+  { name: 'Amphotericin B', category: 'Antifungal' },
+  { name: 'Clotrimazole', category: 'Antifungal' },
+  { name: 'Fluconazole', category: 'Antifungal' },
+  { name: 'Flucytosine', category: 'Antifungal' },
+  { name: 'Itraconazole', category: 'Antifungal' },
+  { name: 'Micafungin', category: 'Antifungal' },
+  { name: 'Nystatin', category: 'Antifungal' },
+  { name: 'Voriconazole', category: 'Antifungal' },
+];
+
 export interface CultureRecord {
   _rowIndex?: number;
   culture_id: string;
@@ -331,6 +400,8 @@ export interface CultureRecord {
   susceptibility_note: string;
   entered_by: string;
   entered_date: string;
+  susceptible_drugs: string[];
+  resistant_drugs: string[];
 }
 
 export interface OrganismRecord {
@@ -350,6 +421,7 @@ export interface IndicationOptionRecord {
   text: string;
   sort_order: number;
   active: boolean;
+  parent_id: string;
 }
 
 export interface DoseRuleRecord {

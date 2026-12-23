@@ -639,6 +639,134 @@ a:hover {
   flex-shrink: 0;
 }
 
+/* Hierarchical Indications */
+.indication-group {
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-muted);
+  overflow: hidden;
+  transition: border-color 0.12s ease;
+}
+
+.indication-group.selected {
+  border-color: var(--brand-primary);
+  background: var(--brand-soft);
+}
+
+.indication-parent-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  cursor: pointer;
+}
+
+.indication-sub-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 0 12px 12px 32px;
+}
+
+.indication-sub-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 8px 11px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  cursor: pointer;
+  font-size: 0.9rem;
+  transition: border-color 0.12s ease, background-color 0.12s ease;
+}
+
+.indication-sub-item:hover {
+  border-color: var(--border-strong);
+}
+
+.indication-sub-item.selected {
+  border-color: var(--brand-primary);
+  background: #f0f8fa;
+  font-weight: 500;
+}
+
+.indication-sub-item input {
+  margin-top: 3px;
+  flex-shrink: 0;
+}
+
+/* Multi-organism S/R Culture Card */
+.organism-entry-card {
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.drug-sr-grid {
+  max-height: 190px;
+  overflow-y: auto;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  padding: 8px;
+  background: var(--bg-muted);
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  gap: 6px;
+}
+
+.drug-sr-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 8px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  font-size: 0.82rem;
+}
+
+.drug-sr-btns {
+  display: inline-flex;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.sr-btn {
+  width: 26px;
+  height: 24px;
+  border-radius: 4px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 0.76rem;
+  font-weight: 700;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.sr-btn.s-active {
+  background: var(--success-text);
+  border-color: var(--success-text);
+  color: #ffffff;
+}
+
+.sr-btn.r-active {
+  background: var(--danger-text);
+  border-color: var(--danger-text);
+  color: #ffffff;
+}
+
 /* Tables */
 .table-wrap {
   width: 100%;

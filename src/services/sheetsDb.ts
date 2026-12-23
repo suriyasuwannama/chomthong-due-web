@@ -129,6 +129,8 @@ export function serializeCulture(c: CultureRecord): string[] {
     c.susceptibility_note,
     c.entered_by,
     c.entered_date,
+    joinList(c.susceptible_drugs),
+    joinList(c.resistant_drugs),
   ];
 }
 
@@ -296,6 +298,8 @@ function parseCultures(rows: string[][]): CultureRecord[] {
       susceptibility_note: (r[5] || '').trim(),
       entered_by: (r[6] || '').trim(),
       entered_date: (r[7] || '').trim(),
+      susceptible_drugs: splitList(r[8]),
+      resistant_drugs: splitList(r[9]),
     });
     return acc;
   }, []);
@@ -327,6 +331,7 @@ function parseIndicationOptions(rows: string[][]): IndicationOptionRecord[] {
       text: (r[3] || '').trim(),
       sort_order: Number(r[4] || i + 1),
       active: toBool(r[5], true),
+      parent_id: (r[6] || '').trim(),
     });
     return acc;
   }, []);

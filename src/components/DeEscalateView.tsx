@@ -217,16 +217,37 @@ export function DeEscalateView({
                     <div
                       key={c.culture_id}
                       style={{
-                        padding: '8px 12px',
+                        padding: '10px 12px',
                         borderRadius: 'var(--radius-sm)',
                         background: 'var(--info-bg)',
                         border: '1px solid var(--info-border)',
                         fontSize: '0.86rem',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 5,
                       }}
                     >
-                      <strong>{c.specimen_type}:</strong>{' '}
-                      {c.organisms.length > 0 ? c.organisms.join(', ') : 'รอผล / ไม่ระบุ'}{' '}
-                      {c.susceptibility_note && <span>— {c.susceptibility_note}</span>}
+                      <div>
+                        <strong>{c.specimen_type}:</strong>{' '}
+                        {c.organisms.length > 0 ? c.organisms.join(', ') : 'รอผล / ไม่ระบุ'}{' '}
+                        {c.susceptibility_note && <span>— {c.susceptibility_note}</span>}
+                      </div>
+                      {c.susceptible_drugs.length > 0 && (
+                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, alignItems: 'center' }}>
+                          <strong style={{ color: 'var(--success-text)', fontSize: '0.8rem' }}>ไว (S):</strong>
+                          {c.susceptible_drugs.map((dr) => (
+                            <span key={dr} className="badge badge-success">{dr}</span>
+                          ))}
+                        </div>
+                      )}
+                      {c.resistant_drugs.length > 0 && (
+                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, alignItems: 'center' }}>
+                          <strong style={{ color: 'var(--danger-text)', fontSize: '0.8rem' }}>ดื้อ (R):</strong>
+                          {c.resistant_drugs.map((dr) => (
+                            <span key={dr} className="badge badge-danger">{dr}</span>
+                          ))}
+                        </div>
+                      )}
                     </div>
                   ))}
                 </div>

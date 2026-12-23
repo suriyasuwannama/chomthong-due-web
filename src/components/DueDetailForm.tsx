@@ -8,11 +8,13 @@ import {
   Save,
   Send,
   Stethoscope,
+  Trash2,
 } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import {
   DIALYSIS_OPTIONS,
   DRUG_LIST,
+  HOSPITAL_ANTIMICROBIALS,
   INFECTION_SITES,
   INDICATION_TYPE_LABELS,
   INTERVAL_OPTIONS,
@@ -30,6 +32,7 @@ import type {
   DrugRoute,
   DueRecord,
   EvalResult,
+  IndicationOptionRecord,
   IndicationType,
   PendingMutation,
   UserRecord,
@@ -59,6 +62,28 @@ import {
   todayBkk,
 } from '../utils/clinical';
 
+interface OrganismEntryDraft {
+  uid: string;
+  organismName: string;
+  orgSearch: string;
+  susceptibleDrugs: string[];
+  resistantDrugs: string[];
+  drugSearch: string;
+  note: string;
+}
+
+function makeEmptyOrganismDraft(): OrganismEntryDraft {
+  return {
+    uid: `org-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    organismName: '',
+    orgSearch: '',
+    susceptibleDrugs: [],
+    resistantDrugs: [],
+    drugSearch: '',
+    note: '',
+  };
+}
+
 interface DueDetailFormProps {
   due: DueRecord;
   db: DatabaseSnapshot;
@@ -76,13 +101,15 @@ export function DueDetailForm({
 }: DueDetailFormProps) {
   const [form, setForm] = useState<DueRecord>(due);
   const [validationError, setValidationError] = useState('');
+  const [parentHintId, setParentHintId] = useState<string | null>(null);
 
-  // Culture entry state (Pharmacist)
+  // Culture entry state (Pharmacist — supports multiple organisms, each with S / R drugs)
   const [specimenType, setSpecimenType] = useState<string>('Blood (H/C)');
   const [specimenOther, setSpecimenOther] = useState('');
-  const [orgQuery, setOrgQuery] = useState('');
-  const [selectedOrgs, setSelectedOrgs] = useState<string[]>([]);
-  const [suscNote, setSuscNote] = useState('');
+  const [organismEntries, setOrganismEntries] = useState<OrganismEntryDraft[]>([
+    makeEmptyOrganismDraft(),
+  ]);
+  const [cultureError, setCultureError] = useState('');
 
   const patient = useMemo(
     () => db.patients.find((p) => p.hn === due.hn),
@@ -122,6 +149,23 @@ export function DueDetailForm({
       .sort((a, b) => a.sort_order - b.sort_order);
   }, [db.indicationOptions, form.drug, form.indication_type]);
 
+  // Group currentTypeOptions into parent headings + their sub-items
+  const indicationGroups = useMemo(() => {
+    const parents = currentTypeOptions.filter((o) => !o.parent_id);
+    const byParent = new Map<string, IndicationOptionRecord[]>();
+    for (const opt of currentTypeOptions) {
+      if (opt.parent_id) {
+        const arr = byParent.get(opt.parent_id) || [];
+        arr.push(opt);
+        byParent.set(opt.parent_id, arr);
+      }
+    }
+    return parents.map((parent) => ({
+      parent,
+      children: byParent.get(parent.option_id) || [],
+    }));
+  }, [currentTypeOptions]);
+
   // Distinct dose categories available for this drug (for Pharmacist override)
   const availableDoseCategories = useMemo(() => {
     const age = Number(form.age_year);
@@ -156,18 +200,10 @@ export function DueDetailForm({
     [due.due_id, form.stop_date, db.deEscalates, db.continuations]
   );
 
-  const filteredOrganisms = useMemo(() => {
-    const q = orgQuery.trim().toLowerCase();
-    return db.organisms
-      .filter((o) => o.active)
-      .filter(
-        (o) =>
-          !q ||
-          o.organism_name.toLowerCase().includes(q) ||
-          o.classification.toLowerCase().includes(q)
-      )
-      .slice(0, 40);
-  }, [db.organisms, orgQuery]);
+  const activeOrganisms = useMemo(
+    () => db.organisms.filter((o) => o.active),
+    [db.organisms]
+  );
 
   const canFillDoctorSection =
     currentUser.role === 'pharmacist' ||
@@ -185,13 +221,89 @@ export function DueDetailForm({
     }));
   };
 
-  const toggleIndication = (optionId: string) => {
+  const toggleStandaloneIndication = (optionId: string) => {
+    setParentHintId(null);
     setForm((prev) => ({
       ...prev,
       indications: prev.indications.includes(optionId)
         ? prev.indications.filter((id) => id !== optionId)
         : [...prev.indications, optionId],
     }));
+  };
+
+  /**
+   * Toggle a sub-item under a parent heading:
+   * - Multiple sub-items can be selected.
+   * - Whenever >= 1 sub-item is selected, the parent heading is automatically checked.
+   * - When all sub-items under that parent are unchecked, the parent heading is automatically unchecked.
+   */
+  const toggleChildIndication = (parentId: string, childId: string, allChildIds: string[]) => {
+    setParentHintId(null);
+    setForm((prev) => {
+      const next = new Set(prev.indications);
+      if (next.has(childId)) {
+        next.delete(childId);
+      } else {
+        next.add(childId);
+      }
+      const anyChildChecked = allChildIds.some((cid) => next.has(cid));
+      if (anyChildChecked) {
+        next.add(parentId);
+      } else {
+        next.delete(parentId);
+      }
+      return { ...prev, indications: Array.from(next) };
+    });
+  };
+
+  /** Clicking a parent that has sub-items: if already checked, clears parent+children; if unchecked, prompts user to pick sub-items */
+  const handleParentWithChildrenClick = (parentId: string, allChildIds: string[]) => {
+    const anyChildChecked = allChildIds.some((cid) => form.indications.includes(cid));
+    if (anyChildChecked || form.indications.includes(parentId)) {
+      setParentHintId(null);
+      setForm((prev) => ({
+        ...prev,
+        indications: prev.indications.filter(
+          (id) => id !== parentId && !allChildIds.includes(id)
+        ),
+      }));
+    } else {
+      setParentHintId(parentId);
+    }
+  };
+
+  const updateOrganismEntry = (
+    uid: string,
+    updater: (prev: OrganismEntryDraft) => OrganismEntryDraft
+  ) => {
+    setOrganismEntries((list) => list.map((e) => (e.uid === uid ? updater(e) : e)));
+  };
+
+  const toggleDrugSR = (uid: string, drugName: string, mode: 'S' | 'R') => {
+    updateOrganismEntry(uid, (entry) => {
+      const sSet = new Set(entry.susceptibleDrugs);
+      const rSet = new Set(entry.resistantDrugs);
+      if (mode === 'S') {
+        if (sSet.has(drugName)) {
+          sSet.delete(drugName);
+        } else {
+          sSet.add(drugName);
+          rSet.delete(drugName);
+        }
+      } else {
+        if (rSet.has(drugName)) {
+          rSet.delete(drugName);
+        } else {
+          rSet.add(drugName);
+          sSet.delete(drugName);
+        }
+      }
+      return {
+        ...entry,
+        susceptibleDrugs: Array.from(sSet),
+        resistantDrugs: Array.from(rSet),
+      };
+    });
   };
 
   const handleSaveClinical = (submitMode: 'draft' | 'filled') => {
@@ -304,36 +416,53 @@ export function DueDetailForm({
 
   const handleAddCulture = (e: React.FormEvent) => {
     e.preventDefault();
+    setCultureError('');
     if (!specimenType) return;
+
+    const missingOrg = organismEntries.some((entry) => !entry.organismName.trim());
+    if (missingOrg) {
+      setCultureError('กรุณาเลือกชื่อเชื้อให้ครบทุกช่อง (หากไม่พบเชื้อให้เลือก "No growth")');
+      return;
+    }
+
     const now = nowBkkIso();
-    const cultureId = generateNextId(
-      'CUL',
-      db.cultures.map((c) => c.culture_id)
-    );
-    const newCulture: CultureRecord = {
-      culture_id: cultureId,
-      due_id: due.due_id,
-      specimen_type: specimenType,
-      specimen_other: specimenType === 'อื่นๆ' ? specimenOther.trim() : '',
-      organisms: selectedOrgs,
-      susceptibility_note: suscNote.trim(),
-      entered_by: currentUser.user_id,
-      entered_date: now.slice(0, 10),
-    };
+    const existingIds = db.cultures.map((c) => c.culture_id);
+    const newCultures: CultureRecord[] = [];
+
+    for (const entry of organismEntries) {
+      const cultureId = generateNextId('CUL', [
+        ...existingIds,
+        ...newCultures.map((c) => c.culture_id),
+      ]);
+      newCultures.push({
+        culture_id: cultureId,
+        due_id: due.due_id,
+        specimen_type: specimenType,
+        specimen_other: specimenType === 'อื่นๆ' ? specimenOther.trim() : '',
+        organisms: [entry.organismName.trim()],
+        susceptibility_note: entry.note.trim(),
+        entered_by: currentUser.user_id,
+        entered_date: now.slice(0, 10),
+        susceptible_drugs: entry.susceptibleDrugs,
+        resistant_drugs: entry.resistantDrugs,
+      });
+    }
 
     onRequestMutation({
       title: 'ยืนยันเพิ่มผลเพาะเชื้อ',
-      actionDescription: `บันทึกผลเพาะเชื้อ (${specimenType}) สำหรับใบ DUE ${due.due_id}`,
+      actionDescription: `บันทึกผลเพาะเชื้อ (${specimenType}) จำนวน ${newCultures.length} เชื้อ สำหรับใบ DUE ${due.due_id}`,
       targetSheet: 'Cultures',
-      affectedCount: 1,
-      detailLines: [
-        `เชื้อที่พบ: ${selectedOrgs.length > 0 ? selectedOrgs.join(', ') : 'ยังไม่ระบุเชื้อ / รอผล'}`,
-      ],
+      affectedCount: newCultures.length,
+      detailLines: newCultures.map((c) => {
+        const sText = c.susceptible_drugs.length > 0 ? ` | ไว (S): ${c.susceptible_drugs.join(', ')}` : '';
+        const rText = c.resistant_drugs.length > 0 ? ` | ดื้อ (R): ${c.resistant_drugs.join(', ')}` : '';
+        return `${c.organisms.join(', ')}${sText}${rText}`;
+      }),
       execute: async () => {
-        await appendSheetRows('Cultures', [serializeCulture(newCulture)]);
-        setSelectedOrgs([]);
-        setSuscNote('');
+        await appendSheetRows('Cultures', newCultures.map(serializeCulture));
+        setOrganismEntries([makeEmptyOrganismDraft()]);
         setSpecimenOther('');
+        setCultureError('');
       },
     });
   };
@@ -768,21 +897,98 @@ export function DueDetailForm({
                   <span className="req-star">*</span>
                 </label>
                 <div className="choice-list">
-                  {currentTypeOptions.map((opt) => {
-                    const selected = form.indications.includes(opt.option_id);
+                  {indicationGroups.map(({ parent, children }) => {
+                    if (children.length === 0) {
+                      const selected = form.indications.includes(parent.option_id);
+                      return (
+                        <label
+                          key={parent.option_id}
+                          className={`choice-row ${selected ? 'selected' : ''}`}
+                        >
+                          <input
+                            type="checkbox"
+                            disabled={!canFillDoctorSection}
+                            checked={selected}
+                            onChange={() => toggleStandaloneIndication(parent.option_id)}
+                          />
+                          <span>{parent.text}</span>
+                        </label>
+                      );
+                    }
+
+                    const childIds = children.map((c) => c.option_id);
+                    const selectedChildCount = childIds.filter((cid) =>
+                      form.indications.includes(cid)
+                    ).length;
+                    const parentSelected =
+                      selectedChildCount > 0 || form.indications.includes(parent.option_id);
+
                     return (
-                      <label
-                        key={opt.option_id}
-                        className={`choice-row ${selected ? 'selected' : ''}`}
+                      <div
+                        key={parent.option_id}
+                        className={`indication-group ${parentSelected ? 'selected' : ''}`}
                       >
-                        <input
-                          type="checkbox"
-                          disabled={!canFillDoctorSection}
-                          checked={selected}
-                          onChange={() => toggleIndication(opt.option_id)}
-                        />
-                        <span>{opt.text}</span>
-                      </label>
+                        <label className="indication-parent-row">
+                          <div style={{ display: 'flex', alignItems: 'flex-start', gap: 10 }}>
+                            <input
+                              type="checkbox"
+                              disabled={!canFillDoctorSection}
+                              checked={parentSelected}
+                              onChange={() =>
+                                handleParentWithChildrenClick(parent.option_id, childIds)
+                              }
+                              style={{ marginTop: 3, flexShrink: 0 }}
+                            />
+                            <span style={{ fontWeight: 600 }}>{parent.text}</span>
+                          </div>
+                          {selectedChildCount > 0 ? (
+                            <span className="badge badge-info">
+                              เลือกแล้ว {selectedChildCount} ข้อ
+                            </span>
+                          ) : (
+                            <span className="badge badge-neutral">เลือกหัวข้อย่อย</span>
+                          )}
+                        </label>
+
+                        {parentHintId === parent.option_id && (
+                          <div
+                            style={{
+                              padding: '0 12px 8px 36px',
+                              fontSize: '0.82rem',
+                              color: 'var(--warning-text)',
+                              fontWeight: 600,
+                            }}
+                          >
+                            กรุณาติ๊กเลือกหัวข้อย่อยด้านล่างอย่างน้อย 1 ข้อ (ระบบจะติ๊กหัวข้อใหญ่ให้โดยอัตโนมัติ)
+                          </div>
+                        )}
+
+                        <div className="indication-sub-list">
+                          {children.map((child) => {
+                            const childChecked = form.indications.includes(child.option_id);
+                            return (
+                              <label
+                                key={child.option_id}
+                                className={`indication-sub-item ${childChecked ? 'selected' : ''}`}
+                              >
+                                <input
+                                  type="checkbox"
+                                  disabled={!canFillDoctorSection}
+                                  checked={childChecked}
+                                  onChange={() =>
+                                    toggleChildIndication(
+                                      parent.option_id,
+                                      child.option_id,
+                                      childIds
+                                    )
+                                  }
+                                />
+                                <span>{child.text}</span>
+                              </label>
+                            );
+                          })}
+                        </div>
+                      </div>
                     );
                   })}
                 </div>
@@ -801,7 +1007,7 @@ export function DueDetailForm({
               />
             </div>
 
-            {/* Regimen / Dosing */}
+            {/* Regimen / Dosing: Dose -> Route -> Interval -> Loading Dose */}
             <div className="field col-3">
               <label htmlFor="due-dose-val">
                 ขนาดยาต่อครั้ง <span className="req-star">*</span>
@@ -820,7 +1026,7 @@ export function DueDetailForm({
                 <select
                   id="due-dose-unit"
                   className="select"
-                  style={{ width: 80 }}
+                  style={{ width: 80, flexShrink: 0 }}
                   disabled={!canFillDoctorSection}
                   value={form.dose_unit}
                   onChange={(e) =>
@@ -831,6 +1037,23 @@ export function DueDetailForm({
                   <option value="g">g</option>
                 </select>
               </div>
+            </div>
+
+            <div className="field col-3">
+              <label htmlFor="due-route">ช่องทางการให้ยา (Route)</label>
+              <select
+                id="due-route"
+                className="select"
+                disabled={!canFillDoctorSection}
+                value={form.route}
+                onChange={(e) =>
+                  setForm({ ...form, route: e.target.value as DrugRoute })
+                }
+              >
+                <option value="IV">IV (ฉีดเข้าหลอดเลือดดำ)</option>
+                <option value="PO">PO (รับประทาน)</option>
+                <option value="NB">NB (ยาพ่น Nebulization)</option>
+              </select>
             </div>
 
             <div className="field col-3">
@@ -864,23 +1087,6 @@ export function DueDetailForm({
                 value={form.loading_dose}
                 onChange={(e) => setForm({ ...form, loading_dose: e.target.value })}
               />
-            </div>
-
-            <div className="field col-3">
-              <label htmlFor="due-route">ช่องทางการให้ยา (Route)</label>
-              <select
-                id="due-route"
-                className="select"
-                disabled={!canFillDoctorSection}
-                value={form.route}
-                onChange={(e) =>
-                  setForm({ ...form, route: e.target.value as DrugRoute })
-                }
-              >
-                <option value="IV">IV (ฉีดเข้าหลอดเลือดดำ)</option>
-                <option value="PO">PO (รับประทาน)</option>
-                <option value="NB">NB (ยาพ่น Nebulization)</option>
-              </select>
             </div>
 
             {/* Live Automatic Dose Calculation Banner */}
@@ -952,14 +1158,14 @@ export function DueDetailForm({
         </div>
       </div>
 
-      {/* Section 2: Cultures (AMASS) */}
+      {/* Section 2: Cultures (AMASS + Hospital Drugs Susceptible / Resistant) */}
       <div className="section-block">
         <div className="section-head">
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <FlaskConical size={18} color="#0f4c5c" />
-            <h2>ส่วนที่ 2: ผลเพาะเชื้อ (Cultures — พจนานุกรม AMASS)</h2>
+            <h2>ส่วนที่ 2: ผลเพาะเชื้อและความไวต่อยา (Cultures — AMASS)</h2>
           </div>
-          <span className="badge badge-neutral">{dueCultures.length} สิ่งส่งตรวจ</span>
+          <span className="badge badge-neutral">{dueCultures.length} รายการเชื้อ</span>
         </div>
         <div className="section-body">
           {dueCultures.length === 0 ? (
@@ -971,20 +1177,25 @@ export function DueDetailForm({
               <table className="data-table">
                 <thead>
                   <tr>
-                    <th>รหัส</th>
                     <th>สิ่งส่งตรวจ</th>
                     <th>เชื้อที่พบ</th>
-                    <th>หมายเหตุความไวเชื้อ</th>
+                    <th>ยาที่ไว (Susceptible)</th>
+                    <th>ยาที่ดื้อ (Resistant)</th>
+                    <th>หมายเหตุ</th>
                     <th>วันที่ลงผล</th>
                   </tr>
                 </thead>
                 <tbody>
                   {dueCultures.map((c) => (
                     <tr key={c.culture_id}>
-                      <td className="mono">{c.culture_id}</td>
                       <td>
-                        {c.specimen_type}
-                        {c.specimen_other ? ` (${c.specimen_other})` : ''}
+                        <div style={{ fontWeight: 600 }}>
+                          {c.specimen_type}
+                          {c.specimen_other ? ` (${c.specimen_other})` : ''}
+                        </div>
+                        <div className="mono" style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
+                          {c.culture_id}
+                        </div>
                       </td>
                       <td>
                         {c.organisms.length === 0 ? (
@@ -1006,6 +1217,32 @@ export function DueDetailForm({
                           </div>
                         )}
                       </td>
+                      <td>
+                        {c.susceptible_drugs.length === 0 ? (
+                          <span style={{ color: 'var(--text-muted)' }}>-</span>
+                        ) : (
+                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+                            {c.susceptible_drugs.map((dr) => (
+                              <span key={dr} className="badge badge-success">
+                                {dr}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </td>
+                      <td>
+                        {c.resistant_drugs.length === 0 ? (
+                          <span style={{ color: 'var(--text-muted)' }}>-</span>
+                        ) : (
+                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+                            {c.resistant_drugs.map((dr) => (
+                              <span key={dr} className="badge badge-danger">
+                                {dr}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </td>
                       <td>{c.susceptibility_note || '-'}</td>
                       <td>{formatThaiDate(c.entered_date)}</td>
                     </tr>
@@ -1021,9 +1258,33 @@ export function DueDetailForm({
               style={{
                 borderTop: '1px solid var(--border-subtle)',
                 paddingTop: 16,
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 14,
               }}
             >
-              <h3 style={{ fontSize: '0.92rem', marginBottom: 12 }}>เพิ่มสิ่งส่งตรวจ / ผลเพาะเชื้อ (เภสัชกร)</h3>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+                <h3 style={{ fontSize: '0.94rem' }}>เพิ่มสิ่งส่งตรวจ / ผลเพาะเชื้อ (ลงได้มากกว่า 1 เชื้อ พร้อมระบุยาที่ไว/ดื้อ)</h3>
+                <button
+                  id="btn-add-organism-card"
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() =>
+                    setOrganismEntries((prev) => [...prev, makeEmptyOrganismDraft()])
+                  }
+                >
+                  <Plus size={14} />
+                  เพิ่มเชื้ออีก 1 ชนิด
+                </button>
+              </div>
+
+              {cultureError && (
+                <div className="alert alert-danger" role="alert" style={{ marginBottom: 0 }}>
+                  <AlertCircle size={17} />
+                  <span>{cultureError}</span>
+                </div>
+              )}
+
               <div className="form-grid">
                 <div className="field col-4">
                   <label htmlFor="cul-specimen">ชนิดสิ่งส่งตรวจ (AMASS)</label>
@@ -1052,92 +1313,253 @@ export function DueDetailForm({
                     />
                   </div>
                 )}
+              </div>
 
-                <div className="field col-8">
-                  <label htmlFor="cul-susc">หมายเหตุความไวเชื้อ (เช่น ESBL+, CRAB, MRSA, MIC)</label>
-                  <input
-                    id="cul-susc"
-                    className="input"
-                    placeholder="เช่น ESBL producing, Susceptible to Meropenem"
-                    value={suscNote}
-                    onChange={(e) => setSuscNote(e.target.value)}
-                  />
-                </div>
+              {/* Per-organism cards */}
+              {organismEntries.map((entry, idx) => {
+                const orgQ = entry.orgSearch.trim().toLowerCase();
+                const matchingOrgs = activeOrganisms
+                  .filter(
+                    (o) =>
+                      !orgQ ||
+                      o.organism_name.toLowerCase().includes(orgQ) ||
+                      o.classification.toLowerCase().includes(orgQ)
+                  )
+                  .slice(0, 30);
 
-                <div className="field col-12">
-                  <label htmlFor="cul-org-search">
-                    เลือกเชื้อที่พบ (ค้นหาจากรายการ AMASS 157 เชื้อ — เลือกแล้ว {selectedOrgs.length})
-                  </label>
-                  <input
-                    id="cul-org-search"
-                    className="input"
-                    placeholder="พิมพ์ชื่อเชื้อ เช่น Acinetobacter, Escherichia, Klebsiella, MRSA, No growth..."
-                    value={orgQuery}
-                    onChange={(e) => setOrgQuery(e.target.value)}
-                  />
-                  {selectedOrgs.length > 0 && (
-                    <div className="choice-grid" style={{ marginTop: 6 }}>
-                      {selectedOrgs.map((name) => (
+                const drugQ = entry.drugSearch.trim().toLowerCase();
+                const matchingDrugs = HOSPITAL_ANTIMICROBIALS.filter(
+                  (d) =>
+                    !drugQ ||
+                    d.name.toLowerCase().includes(drugQ) ||
+                    d.category.toLowerCase().includes(drugQ)
+                );
+
+                return (
+                  <div key={entry.uid} className="organism-entry-card">
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                      <strong style={{ color: 'var(--brand-primary)' }}>
+                        เชื้อที่ {idx + 1}
+                        {entry.organismName ? `: ${entry.organismName}` : ''}
+                      </strong>
+                      {organismEntries.length > 1 && (
                         <button
-                          key={name}
                           type="button"
-                          className="badge badge-info"
-                          style={{ cursor: 'pointer' }}
+                          className="btn btn-ghost btn-sm"
                           onClick={() =>
-                            setSelectedOrgs((prev) => prev.filter((x) => x !== name))
-                          }
-                        >
-                          {name} ×
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                  <div
-                    style={{
-                      maxHeight: 150,
-                      overflowY: 'auto',
-                      border: '1px solid var(--border-subtle)',
-                      borderRadius: 'var(--radius-sm)',
-                      padding: 8,
-                      marginTop: 6,
-                      display: 'flex',
-                      flexWrap: 'wrap',
-                      gap: 6,
-                      background: 'var(--bg-muted)',
-                    }}
-                  >
-                    {filteredOrganisms.map((org) => {
-                      const picked = selectedOrgs.includes(org.organism_name);
-                      return (
-                        <button
-                          key={org.organism_code}
-                          type="button"
-                          className={`choice-pill ${picked ? 'selected' : ''}`}
-                          style={{ padding: '4px 9px', fontSize: '0.82rem' }}
-                          onClick={() =>
-                            setSelectedOrgs((prev) =>
-                              prev.includes(org.organism_name)
-                                ? prev.filter((x) => x !== org.organism_name)
-                                : [...prev, org.organism_name]
+                            setOrganismEntries((prev) =>
+                              prev.filter((item) => item.uid !== entry.uid)
                             )
                           }
                         >
-                          <span>{org.organism_name}</span>
-                          {org.is_contaminant && (
-                            <span style={{ fontSize: '0.72rem', color: 'var(--warning-text)' }}>
-                              (ปนเปื้อน)
-                            </span>
-                          )}
+                          <Trash2 size={14} color="#b41d38" /> ลบเชื้อนี้
                         </button>
-                      );
-                    })}
+                      )}
+                    </div>
+
+                    {/* Organism selector */}
+                    <div className="field">
+                      <label>
+                        เลือกเชื้อที่พบ (AMASS 157 เชื้อ) <span className="req-star">*</span>
+                      </label>
+                      {entry.organismName ? (
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                          <span className="badge badge-info" style={{ fontSize: '0.88rem', padding: '4px 10px' }}>
+                            {entry.organismName}
+                          </span>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() =>
+                              updateOrganismEntry(entry.uid, (prev) => ({
+                                ...prev,
+                                organismName: '',
+                              }))
+                            }
+                          >
+                            เปลี่ยนเชื้อ
+                          </button>
+                        </div>
+                      ) : (
+                        <>
+                          <input
+                            className="input"
+                            placeholder="พิมพ์ค้นหาชื่อเชื้อ เช่น Acinetobacter, Escherichia, Klebsiella, MRSA, No growth..."
+                            value={entry.orgSearch}
+                            onChange={(e) =>
+                              updateOrganismEntry(entry.uid, (prev) => ({
+                                ...prev,
+                                orgSearch: e.target.value,
+                              }))
+                            }
+                          />
+                          <div
+                            style={{
+                              maxHeight: 130,
+                              overflowY: 'auto',
+                              border: '1px solid var(--border-subtle)',
+                              borderRadius: 'var(--radius-sm)',
+                              padding: 7,
+                              marginTop: 5,
+                              display: 'flex',
+                              flexWrap: 'wrap',
+                              gap: 5,
+                              background: 'var(--bg-muted)',
+                            }}
+                          >
+                            {matchingOrgs.map((org) => (
+                              <button
+                                key={org.organism_code}
+                                type="button"
+                                className="choice-pill"
+                                style={{ padding: '4px 9px', fontSize: '0.82rem' }}
+                                onClick={() =>
+                                  updateOrganismEntry(entry.uid, (prev) => ({
+                                    ...prev,
+                                    organismName: org.organism_name,
+                                    orgSearch: '',
+                                  }))
+                                }
+                              >
+                                <span>{org.organism_name}</span>
+                                {org.is_contaminant && (
+                                  <span style={{ fontSize: '0.72rem', color: 'var(--warning-text)' }}>
+                                    (ปนเปื้อน)
+                                  </span>
+                                )}
+                              </button>
+                            ))}
+                          </div>
+                        </>
+                      )}
+                    </div>
+
+                    {/* Susceptible (S) & Resistant (R) Hospital Drug Picker */}
+                    <div className="field">
+                      <label>
+                        ระบุความไวต่อยาของ รพ. (กดปุ่ม <strong>S</strong> = ไว / <strong>R</strong> = ดื้อ — จาก AMASS {HOSPITAL_ANTIMICROBIALS.length} รายการ)
+                      </label>
+
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginBottom: 6 }}>
+                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5, alignItems: 'center' }}>
+                          <span style={{ fontSize: '0.82rem', fontWeight: 700, color: 'var(--success-text)', minWidth: 92 }}>
+                            Susceptible (S):
+                          </span>
+                          {entry.susceptibleDrugs.length === 0 ? (
+                            <span style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>ยังไม่ระบุ</span>
+                          ) : (
+                            entry.susceptibleDrugs.map((dr) => (
+                              <button
+                                key={dr}
+                                type="button"
+                                className="badge badge-success"
+                                style={{ cursor: 'pointer' }}
+                                onClick={() => toggleDrugSR(entry.uid, dr, 'S')}
+                              >
+                                {dr} ×
+                              </button>
+                            ))
+                          )}
+                        </div>
+                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5, alignItems: 'center' }}>
+                          <span style={{ fontSize: '0.82rem', fontWeight: 700, color: 'var(--danger-text)', minWidth: 92 }}>
+                            Resistant (R):
+                          </span>
+                          {entry.resistantDrugs.length === 0 ? (
+                            <span style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>ยังไม่ระบุ</span>
+                          ) : (
+                            entry.resistantDrugs.map((dr) => (
+                              <button
+                                key={dr}
+                                type="button"
+                                className="badge badge-danger"
+                                style={{ cursor: 'pointer' }}
+                                onClick={() => toggleDrugSR(entry.uid, dr, 'R')}
+                              >
+                                {dr} ×
+                              </button>
+                            ))
+                          )}
+                        </div>
+                      </div>
+
+                      <input
+                        className="input"
+                        placeholder="ค้นหายาใน รพ. เช่น Meropenem, Ceftriaxone, Colistin, Amikacin, Vancomycin..."
+                        value={entry.drugSearch}
+                        onChange={(e) =>
+                          updateOrganismEntry(entry.uid, (prev) => ({
+                            ...prev,
+                            drugSearch: e.target.value,
+                          }))
+                        }
+                      />
+
+                      <div className="drug-sr-grid" style={{ marginTop: 6 }}>
+                        {matchingDrugs.map((dr) => {
+                          const isS = entry.susceptibleDrugs.includes(dr.name);
+                          const isR = entry.resistantDrugs.includes(dr.name);
+                          return (
+                            <div key={dr.name} className="drug-sr-row">
+                              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                {dr.name}
+                              </span>
+                              <div className="drug-sr-btns">
+                                <button
+                                  type="button"
+                                  className={`sr-btn ${isS ? 's-active' : ''}`}
+                                  title="ไวต่อยานี้ (Susceptible)"
+                                  onClick={() => toggleDrugSR(entry.uid, dr.name, 'S')}
+                                >
+                                  S
+                                </button>
+                                <button
+                                  type="button"
+                                  className={`sr-btn ${isR ? 'r-active' : ''}`}
+                                  title="ดื้อต่อยานี้ (Resistant)"
+                                  onClick={() => toggleDrugSR(entry.uid, dr.name, 'R')}
+                                >
+                                  R
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <div className="field">
+                      <label>หมายเหตุเพิ่มเติมของเชื้อนี้ (เช่น ESBL+, CRAB, MRSA, MIC)</label>
+                      <input
+                        className="input"
+                        placeholder="ระบุเพิ่มเติม (ถ้ามี)"
+                        value={entry.note}
+                        onChange={(e) =>
+                          updateOrganismEntry(entry.uid, (prev) => ({
+                            ...prev,
+                            note: e.target.value,
+                          }))
+                        }
+                      />
+                    </div>
                   </div>
-                </div>
-              </div>
-              <div style={{ marginTop: 12 }}>
+                );
+              })}
+
+              <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
                 <button id="btn-add-culture" type="submit" className="btn btn-primary btn-sm">
                   <Plus size={15} />
-                  บันทึกผลเพาะเชื้อ
+                  บันทึกผลเพาะเชื้อ ({organismEntries.length} เชื้อ)
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() =>
+                    setOrganismEntries((prev) => [...prev, makeEmptyOrganismDraft()])
+                  }
+                >
+                  <Plus size={14} />
+                  เพิ่มเชื้ออีก 1 ชนิด
                 </button>
               </div>
             </form>
