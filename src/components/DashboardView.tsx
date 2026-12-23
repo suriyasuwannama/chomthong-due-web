@@ -26,7 +26,12 @@ export function DashboardView({ db, currentUser }: DashboardViewProps) {
   const scopedDues = useMemo(() => {
     return db.dues.filter((d) => {
       if (d.fill_status === 'deleted') return false;
-      if (currentUser.role === 'doctor' && d.doctor_id !== currentUser.user_id) return false;
+      if (
+        (currentUser.role === 'doctor' || currentUser.role === 'approver') &&
+        d.doctor_id !== currentUser.user_id
+      ) {
+        return false;
+      }
       if (startDateCutoff && d.order_date < startDateCutoff) return false;
       return true;
     });
@@ -116,7 +121,11 @@ export function DashboardView({ db, currentUser }: DashboardViewProps) {
         <div>
           <h2 style={{ fontSize: '1.05rem' }}>สรุปตัวชี้วัดการใช้ยาต้านจุลชีพควบคุม (DUE Dashboard)</h2>
           <p style={{ fontSize: '0.84rem', color: 'var(--text-muted)' }}>
-            คำนวณข้อมูลสดจาก Google Sheets ({currentUser.role === 'doctor' ? 'เฉพาะใบของท่าน' : 'ภาพรวมทั้งโรงพยาบาล'})
+            คำนวณข้อมูลสดจาก Google Sheets (
+            {currentUser.role === 'doctor' || currentUser.role === 'approver'
+              ? 'เฉพาะใบของท่าน'
+              : 'ภาพรวมทั้งโรงพยาบาล'}
+            )
           </p>
         </div>
         <div className="toolbar-group">

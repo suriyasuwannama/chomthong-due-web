@@ -38,7 +38,10 @@ export function DeEscalateView({
         if (de.status === 'deleted') return false;
         const parent = dueMap.get(de.due_id);
         if (!parent || parent.fill_status === 'deleted') return false;
-        if (currentUser.role === 'doctor' && parent.doctor_id !== currentUser.user_id) {
+        if (
+          (currentUser.role === 'doctor' || currentUser.role === 'approver') &&
+          parent.doctor_id !== currentUser.user_id
+        ) {
           return false;
         }
         if (statusFilter === 'PENDING' && de.status !== 'pending' && de.status !== 'draft') {
@@ -78,7 +81,8 @@ export function DeEscalateView({
       draft.status !== 'not_needed' &&
       (currentUser.role === 'pharmacist' ||
         currentUser.role === 'nurse' ||
-        (currentUser.role === 'doctor' && parent?.doctor_id === currentUser.user_id));
+        ((currentUser.role === 'doctor' || currentUser.role === 'approver') &&
+          parent?.doctor_id === currentUser.user_id));
 
     const handleActionChange = (action: DeEscalateActionType) => {
       setDraft({

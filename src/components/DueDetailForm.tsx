@@ -185,7 +185,7 @@ export function DueDetailForm({
 
   const visitSiblings = useMemo(
     () =>
-      currentUser.role === 'doctor'
+      currentUser.role === 'doctor' || currentUser.role === 'approver'
         ? allVisitSiblings.filter((s) => s.doctor_id === currentUser.user_id)
         : allVisitSiblings,
     [allVisitSiblings, currentUser]
@@ -372,7 +372,8 @@ export function DueDetailForm({
   const canFillDoctorSection =
     currentUser.role === 'pharmacist' ||
     currentUser.role === 'nurse' ||
-    (currentUser.role === 'doctor' && due.doctor_id === currentUser.user_id);
+    ((currentUser.role === 'doctor' || currentUser.role === 'approver') &&
+      due.doctor_id === currentUser.user_id);
 
   const isPharmacist = currentUser.role === 'pharmacist';
 

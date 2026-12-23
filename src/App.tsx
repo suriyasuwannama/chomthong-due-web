@@ -150,9 +150,10 @@ export default function App() {
   // Live pending/overdue counts for sidebar badges
   const badgeCounts = useMemo(() => {
     if (!db || !currentUser) {
-      return { due: 0, dueOverdue: 0, doseAck: 0, deesc: 0, cont: 0, reviewRules: 0 };
+      return { due: 0, dueOverdue: 0, doseAck: 0, deesc: 0, cont: 0, pendingApprovals: 0, reviewRules: 0 };
     }
-    const isDoc = currentUser.role === 'doctor';
+    const isDocLike = currentUser.role === 'doctor' || currentUser.role === 'approver';
+    const isApprover = currentUser.role === 'approver';
     const dueMap = new Map(db.dues.map((d) => [d.due_id, d]));
 
     let due = 0;
@@ -160,7 +161,7 @@ export default function App() {
     let doseAck = 0;
     for (const d of db.dues) {
       if (d.fill_status === 'deleted') continue;
-      if (isDoc && d.doctor_id !== currentUser.user_id) continue;
+      if (isDocLike && d.doctor_id !== currentUser.user_id) continue;
       if (d.fill_status === 'pending' || d.fill_status === 'draft') {
         due += 1;
         if (isOverdue(d.due_date, d.fill_status)) dueOverdue += 1;
@@ -175,21 +176,29 @@ export default function App() {
       if (de.status !== 'pending' && de.status !== 'draft') continue;
       const p = dueMap.get(de.due_id);
       if (!p || p.fill_status === 'deleted') continue;
-      if (isDoc && p.doctor_id !== currentUser.user_id) continue;
+      if (isDocLike && p.doctor_id !== currentUser.user_id) continue;
       deesc += 1;
     }
 
     let cont = 0;
+    let pendingApprovals = 0;
     for (const ct of db.continuations) {
-      if (ct.status !== 'pending' && ct.status !== 'draft') continue;
       const p = dueMap.get(ct.due_id);
       if (!p || p.fill_status === 'deleted') continue;
-      if (isDoc && p.doctor_id !== currentUser.user_id) continue;
+      if (ct.status === 'pending_approval') {
+        if (isApprover || currentUser.role === 'pharmacist') {
+          pendingApprovals += 1;
+          cont += 1;
+        }
+        continue;
+      }
+      if (ct.status !== 'pending' && ct.status !== 'draft') continue;
+      if (isDocLike && p.doctor_id !== currentUser.user_id) continue;
       cont += 1;
     }
 
     const reviewRules = db.doseRules.filter((r) => r.needs_review).length;
-    return { due, dueOverdue, doseAck, deesc, cont, reviewRules };
+    return { due, dueOverdue, doseAck, deesc, cont, pendingApprovals, reviewRules };
   }, [db, currentUser]);
 
   // Unauthenticated -> Email/Password Login Screen
@@ -205,7 +214,7 @@ export default function App() {
   const pageTitles: Record<RouteTab, string> = {
     due: selectedDue ? `ใบ DUE: ${selectedDue.due_id}` : 'ใบประเมินการใช้ยา (DUE)',
     'de-escalate': 'ใบ De-escalate (วันที่ 6)',
-    continuation: 'ใบขอใช้ยาต่อเนื่อง (วันที่ 8, 15, 22...)',
+    continuation: 'ใบขอใช้ยาต่อเนื่อง / Review treatment (วันที่ 8, 14, 21...)',
     dashboard: 'แดชบอร์ดสรุปผล DUE',
     'dose-rules': 'ตารางเกณฑ์ขนาดยา (DoseRules)',
     users: 'จัดการผู้ใช้งาน (Users)',
@@ -214,6 +223,8 @@ export default function App() {
   const roleThai =
     currentUser.role === 'pharmacist'
       ? 'เภสัชกร (แอดมิน)'
+      : currentUser.role === 'approver'
+      ? 'แพทย์ผู้อนุมัติ'
       : currentUser.role === 'nurse'
       ? 'พยาบาล'
       : 'แพทย์';
@@ -433,6 +444,36 @@ export default function App() {
                   onClick={() => navigate('due')}
                 >
                   ไปดูรายการใบ DUE
+                </button>
+              </div>
+            )}
+
+          {currentUser.role === 'approver' &&
+            badgeCounts.pendingApprovals > 0 &&
+            route.tab !== 'continuation' && (
+              <div
+                className="alert alert-warning"
+                role="alert"
+                style={{
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  flexWrap: 'wrap',
+                  gap: 10,
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                  <Bell size={18} style={{ flexShrink: 0 }} />
+                  <span>
+                    <strong>แจ้งเตือนผู้อนุมัติ:</strong> มีใบขอใช้ยาต่อเนื่อง (Review treatment) รอการพิจารณา{' '}
+                    <strong>{badgeCounts.pendingApprovals} รายการ</strong>
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={() => navigate('continuation')}
+                >
+                  ไปพิจารณาอนุมัติ
                 </button>
               </div>
             )}

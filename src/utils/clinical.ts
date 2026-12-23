@@ -74,12 +74,26 @@ export function computeAgeFromBirthDate(birthDate: string): string {
 
 export function isOverdue(dueDate: string, status: string, today = todayBkk()): boolean {
   if (!dueDate) return false;
-  if (status === 'filled' || status === 'not_needed' || status === 'deleted') return false;
+  if (
+    status === 'filled' ||
+    status === 'pending_approval' ||
+    status === 'approved' ||
+    status === 'rejected' ||
+    status === 'not_needed' ||
+    status === 'deleted'
+  ) {
+    return false;
+  }
   return today > dueDate;
 }
 
 export function isFilledLate(dueDate: string, filledAt: string, status: string): boolean {
-  if (status !== 'filled' || !dueDate || !filledAt) return false;
+  const submitted =
+    status === 'filled' ||
+    status === 'pending_approval' ||
+    status === 'approved' ||
+    status === 'rejected';
+  if (!submitted || !dueDate || !filledAt) return false;
   const filledDate = filledAt.slice(0, 10);
   return filledDate > dueDate;
 }
@@ -329,34 +343,39 @@ export function supportsDeEscalate(drug: string, indicationType: string): boolea
   return Boolean(def?.supportsDeEscalate && indicationType === 'empirical');
 }
 
-/** Computes which Continuation rounds (Day 8, 15, 22, 29...) should exist as of today for an active DUE */
+/** Day schedule for Review treatment: Round 1 = Day 8, Round 2 = Day 14, Round 3 = Day 21, Round 4 = Day 28... */
+export function getContinuationDayNumber(round: number): number {
+  return round <= 1 ? 8 : round * 7;
+}
+
+/** Computes which Continuation rounds (Day 8, 14, 21, 28...) should exist as of today for an active DUE */
 export function getMissingContinuationRounds(
   due: DueRecord,
   existingContinuations: ContinuationRecord[],
   today = todayBkk()
-): Array<{ round_no: number; due_date: string }> {
+): Array<{ round_no: number; due_date: string; day_no: number }> {
   if (due.fill_status === 'deleted') return [];
-  if (!due.order_date) return [];
+  const baseDate = due.start_date || due.order_date;
+  if (!baseDate) return [];
 
-  const forDue = existingContinuations.filter((c) => c.due_id === due.due_id);
+  const forDue = existingContinuations.filter((c) => c.due_id === due.due_id && c.status !== 'deleted');
   const existingRounds = new Set(forDue.map((c) => c.round_no));
 
   const endBoundary = due.stop_date || today;
-  const elapsed = diffDays(due.order_date, endBoundary);
+  const elapsed = diffDays(baseDate, endBoundary);
   if (elapsed === null) return [];
 
-  // Rounds due at Day 8 (round 1), 15 (round 2), 22 (round 3)...
-  // Create a round once we reach 1 day before its due date (day 7, 14, 21...) and drug is NOT stopped prior
-  const missing: Array<{ round_no: number; due_date: string }> = [];
+  // Rounds due at Day 8 (round 1), Day 14 (round 2), Day 21 (round 3), Day 28 (round 4)...
+  // Create a round once we reach 1 day before its due date and drug is NOT stopped prior
+  const missing: Array<{ round_no: number; due_date: string; day_no: number }> = [];
   for (let round = 1; round <= 12; round++) {
-    const offset = 8 + (round - 1) * 7; // 8, 15, 22, 29...
-    const roundDueDate = addDays(due.order_date, offset);
+    const dayNo = getContinuationDayNumber(round);
+    const roundDueDate = addDays(baseDate, dayNo);
     if (due.stop_date && due.stop_date < roundDueDate) break;
-    // Generate when today >= roundDueDate - 1 (ready to fill on Day 7/8)
     const triggerDate = addDays(roundDueDate, -1);
     if (today >= triggerDate) {
       if (!existingRounds.has(round)) {
-        missing.push({ round_no: round, due_date: roundDueDate });
+        missing.push({ round_no: round, due_date: roundDueDate, day_no: dayNo });
       }
     } else {
       break;

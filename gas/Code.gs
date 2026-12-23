@@ -61,7 +61,7 @@ function doGet() {
   return jsonOut_({
     ok: true,
     service: 'Chomthong Hospital DUE Backend API',
-    version: '2.1',
+    version: '2.2',
     spreadsheetId: SPREADSHEET_ID,
   });
 }
@@ -76,7 +76,7 @@ function doPost(e) {
     const action = String(body.action || '').trim();
 
     if (action === 'ping') {
-      return jsonOut_({ ok: true, service: 'Chomthong Hospital DUE Backend API', version: '2.1' });
+      return jsonOut_({ ok: true, service: 'Chomthong Hospital DUE Backend API', version: '2.2' });
     }
     if (action === 'login') {
       return jsonOut_(handleLogin_(body));
@@ -501,6 +501,7 @@ function handleLookupPatient_(session, body) {
 
 function handleBootstrap_(session) {
   const isDoctor = session.role === 'doctor';
+  const isApprover = session.role === 'approver';
   const allUsers = readUsersInternal_();
 
   // NEVER send password column to client!
@@ -522,7 +523,7 @@ function handleBootstrap_(session) {
   const contAll = readTabDisplayValues_(TABS.CONTINUATION);
   const master = getCachedMasterData_();
 
-  if (!isDoctor) {
+  if (!isDoctor && !isApprover) {
     const activeHns = [];
     for (var a = 1; a < dueAll.length; a++) {
       var fStatus = String(dueAll[a][42] || '').trim();
@@ -548,19 +549,57 @@ function handleBootstrap_(session) {
     };
   }
 
-  // แพทย์: กรองข้อมูลฝั่งเซิร์ฟเวอร์ให้เห็นเฉพาะใบของตัวเองเท่านั้น
+  // แพทย์ (doctor) เห็นเฉพาะใบของตัวเอง; แพทย์ผู้อนุมัติ (approver) เห็นใบของตัวเอง + ใบขอใช้ยาต่อที่ส่งมาขออนุมัติจากแพทย์ทุกคน
+  const ownDueIds = {};
+  const reviewDueIds = {};
   const allowedDueIds = {};
   const allowedHnList = [];
 
+  if (isApprover) {
+    for (var c = 1; c < contAll.length; c++) {
+      var cStatus = String(contAll[c][8] || '').trim();
+      if (cStatus === 'pending_approval' || cStatus === 'approved' || cStatus === 'rejected') {
+        var cDueId = String(contAll[c][1] || '').trim();
+        if (cDueId) reviewDueIds[cDueId] = true;
+      }
+    }
+  }
+
   const dueFiltered = dueAll.length > 0 ? [dueAll[0]] : [];
+  const visitKeys = {};
   for (var i = 1; i < dueAll.length; i++) {
     var row = dueAll[i];
+    var dueId = String(row[0] || '').trim();
     var docId = String(row[6] || '').trim();
     var fillStatus = String(row[42] || '').trim();
-    if (docId === session.user_id && fillStatus !== 'deleted') {
+    if (fillStatus === 'deleted') continue;
+    var isOwn = docId === session.user_id;
+    var isReviewRef = isApprover && Boolean(reviewDueIds[dueId]);
+    if (isOwn || isReviewRef) {
       dueFiltered.push(row);
-      allowedDueIds[String(row[0] || '').trim()] = true;
-      allowedHnList.push(String(row[4] || '').trim());
+      allowedDueIds[dueId] = true;
+      if (isOwn) ownDueIds[dueId] = true;
+      var hnVal = String(row[4] || '').trim();
+      var vnVal = String(row[5] || '').trim();
+      var ordVal = String(row[1] || '').trim();
+      allowedHnList.push(hnVal);
+      if (hnVal) {
+        visitKeys[hnVal + '|' + (vnVal || ordVal)] = true;
+      }
+    }
+  }
+
+  // รวม due_id ใน Visit เดียวกันเพื่อดึงผลเพาะเชื้อร่วม Visit ให้แพทย์/ผู้อนุมัติเห็นครบ
+  const cultureDueIds = {};
+  for (var dIdx = 1; dIdx < dueAll.length; dIdx++) {
+    var dRow = dueAll[dIdx];
+    if (String(dRow[42] || '').trim() === 'deleted') continue;
+    var dId = String(dRow[0] || '').trim();
+    var dHn = String(dRow[4] || '').trim();
+    var dVn = String(dRow[5] || '').trim();
+    var dOrd = String(dRow[1] || '').trim();
+    if (allowedDueIds[dId] || (dHn && visitKeys[dHn + '|' + (dVn || dOrd)])) {
+      cultureDueIds[dId] = true;
     }
   }
 
@@ -573,6 +612,23 @@ function handleBootstrap_(session) {
     return out;
   };
 
+  // Continuation: doctor เห็นเฉพาะของตนเอง; approver เห็นของตนเอง + ทุกรายการที่ส่งมาขออนุมัติ/พิจารณาแล้ว
+  const contFiltered = contAll.length > 0 ? [contAll[0]] : [];
+  for (var ct = 1; ct < contAll.length; ct++) {
+    var ctRow = contAll[ct];
+    var ctDueId = String(ctRow[1] || '').trim();
+    var ctStatus = String(ctRow[8] || '').trim();
+    if (ctStatus === 'deleted') continue;
+    if (ownDueIds[ctDueId]) {
+      contFiltered.push(ctRow);
+    } else if (
+      isApprover &&
+      (ctStatus === 'pending_approval' || ctStatus === 'approved' || ctStatus === 'rejected')
+    ) {
+      contFiltered.push(ctRow);
+    }
+  }
+
   return {
     ok: true,
     user: session,
@@ -580,12 +636,12 @@ function handleBootstrap_(session) {
       Users: usersRows,
       Patients: readPatientsForHns_(allowedHnList),
       DUE: dueFiltered,
-      Cultures: filterBySet(culturesAll, 1, allowedDueIds),
+      Cultures: filterBySet(culturesAll, 1, cultureDueIds),
       Organisms: master.Organisms,
       IndicationOptions: master.IndicationOptions,
       DoseRules: master.DoseRules,
-      DeEscalate: filterBySet(deEscAll, 1, allowedDueIds),
-      Continuation: filterBySet(contAll, 1, allowedDueIds),
+      DeEscalate: filterBySet(deEscAll, 1, ownDueIds),
+      Continuation: contFiltered,
     },
   };
 }
@@ -594,11 +650,30 @@ function handleBootstrap_(session) {
 
 function assertCanAppend_(session, tabName) {
   if (session.role === 'pharmacist') return;
-  // แพทย์และพยาบาลสามารถให้ระบบสร้างใบ De-escalate อัตโนมัติตอนส่งใบ DUE Empirical ได้
-  if (tabName === TABS.DEESCALATE && (session.role === 'doctor' || session.role === 'nurse')) {
+  // แพทย์ ผู้อนุมัติ และพยาบาลสามารถให้ระบบสร้างใบ De-escalate อัตโนมัติตอนส่งใบ DUE Empirical ได้
+  if (
+    tabName === TABS.DEESCALATE &&
+    (session.role === 'doctor' || session.role === 'approver' || session.role === 'nurse')
+  ) {
+    return;
+  }
+  if (tabName === TABS.CONTINUATION && session.role === 'nurse') {
     return;
   }
   throw new Error('ไม่มีสิทธิ์เพิ่มข้อมูลในแท็บ ' + tabName);
+}
+
+function isOwnerOfDue_(dueId, userId) {
+  var dues = readTabDisplayValues_(TABS.DUE);
+  for (var i = 1; i < dues.length; i++) {
+    if (
+      String(dues[i][0] || '').trim() === dueId &&
+      String(dues[i][6] || '').trim() === userId
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function assertCanUpdateRow_(session, tabName, existingRow) {
@@ -609,27 +684,27 @@ function assertCanUpdateRow_(session, tabName, existingRow) {
     }
     throw new Error('พยาบาลไม่มีสิทธิ์แก้ไขแท็บ ' + tabName);
   }
-  // Doctor: only own DUE / DeEscalate / Continuation
+  // Doctor / Approver: only own DUE & DeEscalate
   if (tabName === TABS.DUE) {
     if (String(existingRow[6] || '').trim() !== session.user_id) {
       throw new Error('แพทย์แก้ไขได้เฉพาะใบ DUE ของตนเองเท่านั้น');
     }
     return;
   }
-  if (tabName === TABS.DEESCALATE || tabName === TABS.CONTINUATION) {
-    var parentDueId = String(existingRow[1] || '').trim();
-    var dues = readTabDisplayValues_(TABS.DUE);
-    var owns = false;
-    for (var i = 1; i < dues.length; i++) {
-      if (
-        String(dues[i][0] || '').trim() === parentDueId &&
-        String(dues[i][6] || '').trim() === session.user_id
-      ) {
-        owns = true;
-        break;
-      }
+  if (tabName === TABS.DEESCALATE) {
+    var parentDeDueId = String(existingRow[1] || '').trim();
+    if (!isOwnerOfDue_(parentDeDueId, session.user_id)) {
+      throw new Error('แพทย์แก้ไขได้เฉพาะใบงานของตนเองเท่านั้น');
     }
-    if (!owns) throw new Error('แพทย์แก้ไขได้เฉพาะใบงานของตนเองเท่านั้น');
+    return;
+  }
+  if (tabName === TABS.CONTINUATION) {
+    // แพทย์ผู้อนุมัติ (approver) สามารถพิจารณาอนุมัติ/ไม่อนุมัติใบขอใช้ยาต่อของแพทย์ทุกท่านได้
+    if (session.role === 'approver') return;
+    var parentContDueId = String(existingRow[1] || '').trim();
+    if (!isOwnerOfDue_(parentContDueId, session.user_id)) {
+      throw new Error('แพทย์แก้ไขได้เฉพาะใบขอใช้ยาต่อของตนเองเท่านั้น');
+    }
     return;
   }
   throw new Error('ไม่มีสิทธิ์แก้ไขแท็บ ' + tabName);
@@ -752,6 +827,35 @@ function handleUpdateRow_(session, body) {
       // ห้ามแพทย์/พยาบาล soft delete
       if (finalValues[42] === 'deleted') {
         throw new Error('เฉพาะเภสัชกรเท่านั้นที่สามารถลบใบ DUE ได้');
+      }
+    }
+
+    // ป้องกันสิทธิ์การอนุมัติใน Continuation
+    if (tabName === TABS.CONTINUATION) {
+      var newStatus = String(finalValues[8] || '').trim();
+      var newAppr = String(finalValues[15] || '').trim();
+      if (session.role !== 'approver' && session.role !== 'pharmacist') {
+        if (
+          newStatus === 'approved' ||
+          newStatus === 'rejected' ||
+          newAppr === 'approved' ||
+          newAppr === 'rejected'
+        ) {
+          throw new Error('เฉพาะแพทย์ผู้อนุมัติเท่านั้นที่สามารถอนุมัติหรือไม่อนุมัติใบขอใช้ยาต่อได้');
+        }
+      }
+      // หากผู้อนุมัติพิจารณาใบของแพทย์ท่านอื่น ให้คงข้อมูลฝั่งผู้ขอเดิมไว้และอัปเดตเฉพาะผลการอนุมัติ
+      if (session.role === 'approver' && !isOwnerOfDue_(String(found.rowData[1] || '').trim(), session.user_id)) {
+        var preserved = found.rowData.slice();
+        while (preserved.length < finalValues.length) preserved.push('');
+        preserved[8] = finalValues[8];   // status
+        preserved[11] = finalValues[11]; // updated_by
+        preserved[12] = finalValues[12]; // updated_at
+        preserved[15] = finalValues[15]; // approval_status
+        preserved[16] = finalValues[16]; // approval_note
+        preserved[17] = finalValues[17]; // approved_by
+        preserved[18] = finalValues[18]; // approved_at
+        finalValues = preserved;
       }
     }
 

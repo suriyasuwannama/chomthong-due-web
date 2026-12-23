@@ -1,7 +1,19 @@
-export type UserRole = 'doctor' | 'nurse' | 'pharmacist';
+export type UserRole = 'doctor' | 'approver' | 'nurse' | 'pharmacist';
 
 export type FillStatus = 'pending' | 'draft' | 'filled' | 'deleted';
 export type SubFormStatus = 'pending' | 'draft' | 'filled' | 'not_needed' | 'deleted';
+export type ContinuationStatus =
+  | 'pending'
+  | 'draft'
+  | 'pending_approval'
+  | 'approved'
+  | 'rejected'
+  | 'filled'
+  | 'not_needed'
+  | 'deleted';
+export type ContinuationReviewAction = '' | 'confirm_continue' | 'switch_iv' | 'switch_po' | 'stop';
+export type ContinuationTxType = '' | 'empirical' | 'specific';
+export type ContinuationApprovalStatus = '' | 'pending' | 'approved' | 'rejected' | 'not_required';
 export type EvalStatus = 'pending' | 'evaluated';
 export type EvalResult = '' | 'เหมาะสม' | 'ไม่เหมาะสม' | 'ประเมินไม่ได้';
 export type DoseStatus = '' | 'เหมาะสม' | 'สูงไป' | 'ต่ำไป';
@@ -486,11 +498,18 @@ export interface ContinuationRecord {
   lab_culture_summary: string;
   continue_reason: string;
   planned_duration_days: string;
-  status: SubFormStatus;
+  status: ContinuationStatus;
   filled_by: string;
   filled_at: string;
   updated_by: string;
   updated_at: string;
+  review_action: ContinuationReviewAction;
+  confirm_tx_type: ContinuationTxType;
+  approval_status: ContinuationApprovalStatus;
+  approval_note: string;
+  approved_by: string;
+  approved_at: string;
+  review_day: string;
 }
 
 export interface DatabaseSnapshot {

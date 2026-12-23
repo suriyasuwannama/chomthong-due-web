@@ -101,7 +101,7 @@ export function DueListView({
   );
 
   const activeDoctors = useMemo(
-    () => db.users.filter((u) => u.active && u.role === 'doctor'),
+    () => db.users.filter((u) => u.active && (u.role === 'doctor' || u.role === 'approver')),
     [db.users]
   );
 
@@ -119,7 +119,10 @@ export function DueListView({
     return db.dues
       .filter((d) => {
         if (d.fill_status === 'deleted') return false;
-        if (currentUser.role === 'doctor' && d.doctor_id !== currentUser.user_id) {
+        if (
+          (currentUser.role === 'doctor' || currentUser.role === 'approver') &&
+          d.doctor_id !== currentUser.user_id
+        ) {
           return false;
         }
         if (drugFilter !== 'ALL' && d.drug !== drugFilter) return false;
@@ -644,7 +647,7 @@ export function DueListView({
           <div>
             <strong>รายการใบ DUE ({visibleDues.length} รายการ)</strong>
             <span style={{ marginLeft: 10, fontSize: '0.83rem', color: 'var(--text-muted)' }}>
-              {currentUser.role === 'doctor'
+              {currentUser.role === 'doctor' || currentUser.role === 'approver'
                 ? 'แสดงเฉพาะใบที่ระบุชื่อแพทย์ของท่าน'
                 : currentUser.role === 'nurse'
                 ? 'พยาบาลสามารถเปิดกรอกข้อมูลแทนแพทย์ได้ทุกใบ'

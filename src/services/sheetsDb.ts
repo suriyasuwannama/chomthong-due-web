@@ -1,5 +1,9 @@
 import type {
+  ContinuationApprovalStatus,
   ContinuationRecord,
+  ContinuationReviewAction,
+  ContinuationStatus,
+  ContinuationTxType,
   CultureRecord,
   DatabaseSnapshot,
   DeEscalateActionType,
@@ -210,6 +214,13 @@ export function serializeContinuation(c: ContinuationRecord): string[] {
     c.filled_at,
     c.updated_by,
     c.updated_at,
+    c.review_action || '',
+    c.confirm_tx_type || '',
+    c.approval_status || '',
+    c.approval_note || '',
+    c.approved_by || '',
+    c.approved_at || '',
+    c.review_day || '',
   ];
 }
 
@@ -453,11 +464,18 @@ function parseContinuations(rows: string[][]): ContinuationRecord[] {
       lab_culture_summary: (r[5] || '').trim(),
       continue_reason: (r[6] || '').trim(),
       planned_duration_days: (r[7] || '').trim(),
-      status: (r[8] || 'pending').trim() as SubFormStatus,
+      status: (r[8] || 'pending').trim() as ContinuationStatus,
       filled_by: (r[9] || '').trim(),
       filled_at: (r[10] || '').trim(),
       updated_by: (r[11] || '').trim(),
       updated_at: (r[12] || '').trim(),
+      review_action: (r[13] || '').trim() as ContinuationReviewAction,
+      confirm_tx_type: (r[14] || '').trim() as ContinuationTxType,
+      approval_status: (r[15] || '').trim() as ContinuationApprovalStatus,
+      approval_note: (r[16] || '').trim(),
+      approved_by: (r[17] || '').trim(),
+      approved_at: (r[18] || '').trim(),
+      review_day: (r[19] || '').trim(),
     });
     return acc;
   }, []);

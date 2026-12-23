@@ -15,6 +15,7 @@ interface UsersViewProps {
 
 const ROLE_LABELS: Record<UserRole, string> = {
   doctor: 'แพทย์ (Doctor)',
+  approver: 'แพทย์ผู้อนุมัติ (Approver)',
   nurse: 'พยาบาล (Nurse)',
   pharmacist: 'เภสัชกร / แอดมิน (Pharmacist)',
 };
@@ -166,6 +167,8 @@ export function UsersView({ db, onRequestMutation }: UsersViewProps) {
                       className={`badge ${
                         u.role === 'pharmacist'
                           ? 'badge-info'
+                          : u.role === 'approver'
+                          ? 'badge-warning'
                           : u.role === 'doctor'
                           ? 'badge-success'
                           : 'badge-neutral'
@@ -183,7 +186,33 @@ export function UsersView({ db, onRequestMutation }: UsersViewProps) {
                     )}
                   </td>
                   <td>
-                    <div style={{ display: 'flex', gap: 6 }}>
+                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                      {(u.role === 'doctor' || u.role === 'approver') && (
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          onClick={() => {
+                            const nextRole: UserRole = u.role === 'approver' ? 'doctor' : 'approver';
+                            onRequestMutation({
+                              title:
+                                nextRole === 'approver'
+                                  ? 'ตั้งเป็นแพทย์ผู้อนุมัติ'
+                                  : 'เปลี่ยนกลับเป็นแพทย์ทั่วไป',
+                              actionDescription: `เปลี่ยนบทบาทของ ${u.name} (${u.user_id}) เป็น ${ROLE_LABELS[nextRole]}`,
+                              targetSheet: `Users (${u.user_id})`,
+                              affectedCount: 1,
+                              execute: async () => {
+                                await updateUserAccount({
+                                  user_id: u.user_id,
+                                  role: nextRole,
+                                });
+                              },
+                            });
+                          }}
+                        >
+                          {u.role === 'approver' ? 'ยกเลิกผู้อนุมัติ' : 'ตั้งเป็นผู้อนุมัติ'}
+                        </button>
+                      )}
                       <button
                         type="button"
                         className="btn btn-sm"
@@ -262,6 +291,7 @@ export function UsersView({ db, onRequestMutation }: UsersViewProps) {
                       onChange={(e) => setRole(e.target.value as UserRole)}
                     >
                       <option value="doctor">แพทย์ (เห็นเฉพาะใบของตัวเอง)</option>
+                      <option value="approver">แพทย์ผู้อนุมัติ (อนุมัติใบขอใช้ยาต่อทุกใบ)</option>
                       <option value="nurse">พยาบาล (กรอกแทนแพทย์ได้ทุกใบ)</option>
                       <option value="pharmacist">เภสัชกร (แอดมิน/ประเมินทุกใบ)</option>
                     </select>
