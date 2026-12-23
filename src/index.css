@@ -555,6 +555,14 @@ a:hover {
   transition: border-color 0.15s ease, box-shadow 0.15s ease;
 }
 
+input[type='date'].input {
+  display: block;
+  min-height: 40px;
+  -webkit-appearance: none;
+  appearance: none;
+  text-align: left;
+}
+
 .input:focus,
 .select:focus,
 .textarea:focus {
@@ -910,8 +918,9 @@ a:hover {
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 18px;
+  padding: 16px;
   z-index: 100;
+  overscroll-behavior: contain;
 }
 
 .modal-card {
@@ -922,6 +931,8 @@ a:hover {
   max-width: 540px;
   width: 100%;
   max-height: 90vh;
+  max-height: 90dvh;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -931,27 +942,42 @@ a:hover {
   max-width: 680px;
 }
 
+.modal-card > form {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+}
+
 .modal-header {
-  padding: 16px 20px;
+  padding: 14px 18px;
   border-bottom: 1px solid var(--border-subtle);
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+  flex-shrink: 0;
 }
 
 .modal-body {
-  padding: 18px 20px;
+  padding: 16px 18px;
+  flex: 1 1 auto;
+  min-height: 0;
   overflow-y: auto;
+  overflow-x: hidden;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
 }
 
 .modal-footer {
-  padding: 14px 20px;
+  padding: 12px 18px;
   border-top: 1px solid var(--border-subtle);
   background: var(--bg-muted);
   display: flex;
   justify-content: flex-end;
   gap: 10px;
+  flex-shrink: 0;
 }
 
 /* Auth Gate */
@@ -1105,5 +1131,32 @@ a:hover {
   .bar-row {
     grid-template-columns: 118px 1fr 44px;
     font-size: 0.82rem;
+  }
+
+  .modal-backdrop {
+    padding: max(10px, env(safe-area-inset-top)) 10px max(10px, env(safe-area-inset-bottom));
+  }
+
+  .modal-card {
+    max-height: 92vh;
+    max-height: 92dvh;
+  }
+
+  .modal-header {
+    padding: 12px 14px;
+  }
+
+  .modal-body {
+    padding: 14px;
+  }
+
+  .modal-footer {
+    padding: 10px 14px;
+  }
+
+  .input,
+  .select,
+  .textarea {
+    font-size: 16px;
   }
 }

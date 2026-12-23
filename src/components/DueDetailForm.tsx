@@ -2118,15 +2118,22 @@ export function DueDetailForm({
       {showAddVisitModal && (
         <div
           className="modal-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="add-visit-due-title"
+          onClick={() => setShowAddVisitModal(false)}
         >
-          <div className="modal-card" style={{ maxWidth: 600 }}>
-            <div className="modal-head">
+          <div
+            className="modal-card"
+            style={{ maxWidth: 600 }}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="add-visit-due-title"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="modal-header">
               <div>
-                <h2 id="add-visit-due-title">เพิ่มใบ DUE ยาอื่นใน Visit นี้</h2>
-                <p style={{ fontSize: '0.84rem', color: 'var(--text-secondary)', marginTop: 2 }}>
+                <h2 id="add-visit-due-title" style={{ fontSize: '1.05rem' }}>
+                  เพิ่มใบ DUE ยาอื่นใน Visit นี้
+                </h2>
+                <p style={{ fontSize: '0.82rem', color: 'var(--text-secondary)', marginTop: 2 }}>
                   ระบบจะ Prefill ข้อมูลผู้ป่วยและข้อมูลคลินิกจาก Visit นี้ให้โดยอัตโนมัติ (สามารถแก้ไขได้ทุกช่อง)
                 </p>
               </div>
@@ -2244,7 +2251,7 @@ export function DueDetailForm({
                 </div>
               </div>
 
-              <div className="modal-foot">
+              <div className="modal-footer">
                 <button
                   type="button"
                   className="btn"
