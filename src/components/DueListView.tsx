@@ -240,7 +240,6 @@ export function DueListView({
 
   const handleSoftDelete = (due: DueRecord, e: React.MouseEvent) => {
     e.stopPropagation();
-    if (!due._rowIndex) return;
     const now = nowBkkIso();
     const updated: DueRecord = {
       ...due,
@@ -251,11 +250,11 @@ export function DueListView({
     onRequestMutation({
       title: 'ยืนยันลบใบ DUE (Soft Delete)',
       actionDescription: `เปลี่ยนสถานะใบ DUE ${due.due_id} (${due.drug} — HN ${due.hn}) เป็น deleted (ไม่ลบแถวจริงใน Google Sheets)`,
-      targetSheet: `DUE (แถวที่ ${due._rowIndex})`,
+      targetSheet: `DUE (${due.due_id})`,
       affectedCount: 1,
       danger: true,
       execute: async () => {
-        await updateSheetRow('DUE', due._rowIndex!, serializeDue(updated));
+        await updateSheetRow('DUE', due.due_id, serializeDue(updated));
       },
     });
   };

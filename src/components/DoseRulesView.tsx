@@ -39,7 +39,7 @@ export function DoseRulesView({
   }, [db.doseRules, drugFilter, onlyReview]);
 
   const handleSaveRule = (markVerified: boolean) => {
-    if (!editing || !editing._rowIndex) return;
+    if (!editing) return;
     const updated: DoseRuleRecord = {
       ...editing,
       needs_review: markVerified ? false : editing.needs_review,
@@ -50,14 +50,14 @@ export function DoseRulesView({
     onRequestMutation({
       title: markVerified ? 'ยืนยันตรวจสอบและบันทึกตารางขนาดยา' : 'ยืนยันแก้ไขตารางขนาดยา',
       actionDescription: `อัปเดตกฎขนาดยา ${updated.rule_id} (${updated.drug} — ${updated.population} / ${updated.dose_category})`,
-      targetSheet: `DoseRules (แถวที่ ${editing._rowIndex})`,
+      targetSheet: `DoseRules (${updated.rule_id})`,
       affectedCount: 1,
       detailLines: [
         `ช่วงขนาดยา: ${updated.min_daily}–${updated.max_daily} ${updated.unit} (เพดาน ${updated.daily_cap_mg} mg/day)`,
         ...(markVerified ? [`บันทึกผู้ตรวจสอบ: ${currentUser.name} (${todayBkk()})`] : []),
       ],
       execute: async () => {
-        await updateSheetRow('DoseRules', editing._rowIndex!, serializeDoseRule(updated));
+        await updateSheetRow('DoseRules', updated.rule_id, serializeDoseRule(updated));
         setEditing(null);
       },
     });

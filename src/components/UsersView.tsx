@@ -1,4 +1,4 @@
-import { AlertCircle, UserPlus, X } from 'lucide-react';
+import { AlertCircle, KeyRound, UserPlus, X } from 'lucide-react';
 import { useState } from 'react';
 import type {
   DatabaseSnapshot,
@@ -6,7 +6,7 @@ import type {
   UserRecord,
   UserRole,
 } from '../types/due';
-import { appendSheetRows, serializeUser, updateSheetRow } from '../services/sheetsDb';
+import { createUserAccount, updateUserAccount } from '../services/sheetsDb';
 
 interface UsersViewProps {
   db: DatabaseSnapshot;
@@ -23,10 +23,15 @@ export function UsersView({ db, onRequestMutation }: UsersViewProps) {
   const [showAdd, setShowAdd] = useState(false);
   const [userId, setUserId] = useState('');
   const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
   const [name, setName] = useState('');
   const [role, setRole] = useState<UserRole>('doctor');
   const [lineId, setLineId] = useState('');
   const [err, setErr] = useState('');
+
+  // Reset password modal
+  const [resetTarget, setResetTarget] = useState<UserRecord | null>(null);
+  const [newPassword, setNewPassword] = useState('');
 
   const handleCreate = (e: React.FormEvent) => {
     e.preventDefault();
@@ -34,12 +39,17 @@ export function UsersView({ db, onRequestMutation }: UsersViewProps) {
     const uid = userId.trim();
     const em = email.trim().toLowerCase();
     const nm = name.trim();
-    if (!uid || !em || !nm) {
-      setErr('กรุณากรอก รหัสผู้ใช้, อีเมล Google และชื่อ-นามสกุล ให้ครบถ้วน');
+    const pw = password.trim();
+    if (!uid || !em || !nm || !pw) {
+      setErr('กรุณากรอก รหัสผู้ใช้, อีเมล, รหัสผ่าน และชื่อ-นามสกุล ให้ครบถ้วน');
       return;
     }
-    if (db.users.some((u) => u.user_id === uid)) {
-      setErr(`รหัสผู้ใช้ ${uid} มีอยู่แล้วในระบบ`);
+    if (pw.length < 6) {
+      setErr('รหัสผ่านควรมีความยาวอย่างน้อย 6 ตัวอักษร');
+      return;
+    }
+    if (db.users.some((u) => u.user_id === uid || u.email === em)) {
+      setErr(`รหัสผู้ใช้ ${uid} หรืออีเมล ${em} มีอยู่แล้วในระบบ`);
       return;
     }
 
@@ -58,13 +68,15 @@ export function UsersView({ db, onRequestMutation }: UsersViewProps) {
       targetSheet: 'Users',
       affectedCount: 1,
       detailLines: [
-        'อย่าลืมแชร์สิทธิ์ Editor ของไฟล์ Google Sheet DUE databse ให้กับอีเมลนี้ด้วย (และเพิ่มใน OAuth Test users หากแอปยังอยู่ในโหมด Testing)',
+        'รหัสผ่านจะถูกเข้ารหัสแบบ SHA-256 อัตโนมัติก่อนบันทึกลง Google Sheets',
+        'ผู้ใช้สามารถเข้าสู่ระบบด้วยอีเมลและรหัสผ่านนี้ได้ทันทีโดยไม่ต้องแชร์ไฟล์ Google Sheet',
       ],
       execute: async () => {
-        await appendSheetRows('Users', [serializeUser(newUser)]);
+        await createUserAccount(newUser, pw);
         setShowAdd(false);
         setUserId('');
         setEmail('');
+        setPassword('');
         setName('');
         setLineId('');
       },
@@ -72,16 +84,34 @@ export function UsersView({ db, onRequestMutation }: UsersViewProps) {
   };
 
   const toggleActive = (u: UserRecord) => {
-    if (!u._rowIndex) return;
-    const updated: UserRecord = { ...u, active: !u.active };
+    const nextActive = !u.active;
     onRequestMutation({
-      title: updated.active ? 'ยืนยันเปิดใช้งานบัญชี' : 'ยืนยันปิดใช้งานบัญชี',
-      actionDescription: `${updated.active ? 'เปิดใช้งาน' : 'ปิดใช้งาน'} บัญชี ${u.name} (${u.user_id})`,
-      targetSheet: `Users (แถวที่ ${u._rowIndex})`,
+      title: nextActive ? 'ยืนยันเปิดใช้งานบัญชี' : 'ยืนยันปิดใช้งานบัญชี',
+      actionDescription: `${nextActive ? 'เปิดใช้งาน' : 'ปิดใช้งาน'} บัญชี ${u.name} (${u.user_id})`,
+      targetSheet: `Users (${u.user_id})`,
       affectedCount: 1,
-      danger: !updated.active,
+      danger: !nextActive,
       execute: async () => {
-        await updateSheetRow('Users', u._rowIndex!, serializeUser(updated));
+        await updateUserAccount({ user_id: u.user_id, active: nextActive });
+      },
+    });
+  };
+
+  const handleResetPassword = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!resetTarget) return;
+    const pw = newPassword.trim();
+    if (pw.length < 6) return;
+    onRequestMutation({
+      title: 'ยืนยันเปลี่ยนรหัสผ่านผู้ใช้งาน',
+      actionDescription: `ตั้งรหัสผ่านใหม่ให้บัญชี ${resetTarget.name} (${resetTarget.user_id})`,
+      targetSheet: `Users (${resetTarget.user_id})`,
+      affectedCount: 1,
+      detailLines: ['รหัสผ่านใหม่จะถูกเข้ารหัสแบบ SHA-256 ก่อนบันทึก'],
+      execute: async () => {
+        await updateUserAccount({ user_id: resetTarget.user_id, newPassword: pw });
+        setResetTarget(null);
+        setNewPassword('');
       },
     });
   };
@@ -92,7 +122,7 @@ export function UsersView({ db, onRequestMutation }: UsersViewProps) {
         <div>
           <h2 style={{ fontSize: '1.05rem' }}>จัดการผู้ใช้งานและสิทธิ์ (Users)</h2>
           <p style={{ fontSize: '0.84rem', color: 'var(--text-muted)' }}>
-            กำหนดสิทธิ์แพทย์ พยาบาล และเภสัชกร โดยจับคู่จากอีเมล Google ที่ใช้เข้าสู่ระบบ
+            กำหนดบัญชีแพทย์ พยาบาล และเภสัชกร พร้อมตั้งรหัสผ่านแบบเข้ารหัส SHA-256 (ไม่ต้องแชร์ไฟล์ Sheet ให้แพทย์/พยาบาล)
           </p>
         </div>
         <button
@@ -116,11 +146,11 @@ export function UsersView({ db, onRequestMutation }: UsersViewProps) {
               <tr>
                 <th>รหัสผู้ใช้ (user_id)</th>
                 <th>ชื่อ-นามสกุล</th>
-                <th>อีเมล Google</th>
+                <th>อีเมล</th>
                 <th>บทบาท</th>
                 <th>LINE ID</th>
                 <th>สถานะ</th>
-                <th style={{ width: 120 }}>จัดการ</th>
+                <th style={{ width: 220 }}>จัดการ</th>
               </tr>
             </thead>
             <tbody>
@@ -153,13 +183,25 @@ export function UsersView({ db, onRequestMutation }: UsersViewProps) {
                     )}
                   </td>
                   <td>
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      onClick={() => toggleActive(u)}
-                    >
-                      {u.active ? 'ปิดใช้งาน' : 'เปิดใช้งาน'}
-                    </button>
+                    <div style={{ display: 'flex', gap: 6 }}>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => {
+                          setResetTarget(u);
+                          setNewPassword('');
+                        }}
+                      >
+                        <KeyRound size={14} /> รหัสผ่าน
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => toggleActive(u)}
+                      >
+                        {u.active ? 'ปิดใช้งาน' : 'เปิดใช้งาน'}
+                      </button>
+                    </div>
                   </td>
                 </tr>
               ))}
@@ -239,15 +281,29 @@ export function UsersView({ db, onRequestMutation }: UsersViewProps) {
                   </div>
                   <div className="field col-12">
                     <label htmlFor="u-email">
-                      อีเมล Google <span className="req-star">*</span>
+                      อีเมลสำหรับเข้าสู่ระบบ <span className="req-star">*</span>
                     </label>
                     <input
                       id="u-email"
                       className="input mono"
                       type="email"
-                      placeholder="doctor@gmail.com"
+                      placeholder="doctor@chomthong.go.th หรือ Gmail"
                       value={email}
                       onChange={(e) => setEmail(e.target.value)}
+                      required
+                    />
+                  </div>
+                  <div className="field col-12">
+                    <label htmlFor="u-pass">
+                      รหัสผ่านตั้งต้น (อย่างน้อย 6 ตัวอักษร) <span className="req-star">*</span>
+                    </label>
+                    <input
+                      id="u-pass"
+                      className="input"
+                      type="password"
+                      placeholder="กำหนดรหัสผ่าน (เข้ารหัส SHA-256 อัตโนมัติ)"
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
                       required
                     />
                   </div>
@@ -268,6 +324,55 @@ export function UsersView({ db, onRequestMutation }: UsersViewProps) {
                 </button>
                 <button id="btn-submit-add-user" type="submit" className="btn btn-primary">
                   เพิ่มผู้ใช้งาน
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {resetTarget && (
+        <div className="modal-backdrop" onClick={() => setResetTarget(null)}>
+          <div
+            className="modal-card"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="reset-pass-title"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="modal-header">
+              <h3 id="reset-pass-title">เปลี่ยนรหัสผ่าน: {resetTarget.name}</h3>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={() => setResetTarget(null)}
+              >
+                <X size={18} />
+              </button>
+            </div>
+            <form onSubmit={handleResetPassword}>
+              <div className="modal-body">
+                <div className="field">
+                  <label htmlFor="u-new-pass">
+                    รหัสผ่านใหม่ (อย่างน้อย 6 ตัวอักษร) <span className="req-star">*</span>
+                  </label>
+                  <input
+                    id="u-new-pass"
+                    className="input"
+                    type="password"
+                    minLength={6}
+                    value={newPassword}
+                    onChange={(e) => setNewPassword(e.target.value)}
+                    required
+                  />
+                </div>
+              </div>
+              <div className="modal-footer">
+                <button type="button" className="btn" onClick={() => setResetTarget(null)}>
+                  ยกเลิก
+                </button>
+                <button type="submit" className="btn btn-primary">
+                  บันทึกรหัสผ่านใหม่
                 </button>
               </div>
             </form>

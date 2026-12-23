@@ -195,7 +195,6 @@ export function DueDetailForm({
 
   const handleSaveClinical = (submitMode: 'draft' | 'filled') => {
     setValidationError('');
-    if (!due._rowIndex) return;
 
     if (submitMode === 'filled') {
       const missing: string[] = [];
@@ -281,7 +280,7 @@ export function DueDetailForm({
         submitMode === 'filled'
           ? `ส่งข้อมูลใบ DUE ${due.due_id} (${form.drug} — HN ${due.hn}) บันทึกผู้กรอกจริงคือ ${currentUser.name}`
           : `บันทึกร่างใบ DUE ${due.due_id} ลง Google Sheets`,
-      targetSheet: newDeEsc ? `DUE (แถวที่ ${due._rowIndex}), DeEscalate` : `DUE (แถวที่ ${due._rowIndex})`,
+      targetSheet: newDeEsc ? `DUE (${due.due_id}), DeEscalate` : `DUE (${due.due_id})`,
       affectedCount: newDeEsc ? 2 : 1,
       detailLines: [
         ...(doseEval.dailyDoseMg !== null
@@ -294,7 +293,7 @@ export function DueDetailForm({
           : []),
       ],
       execute: async () => {
-        await updateSheetRow('DUE', due._rowIndex!, serializeDue(updatedDue));
+        await updateSheetRow('DUE', due.due_id, serializeDue(updatedDue));
         if (newDeEsc) {
           await appendSheetRows('DeEscalate', [serializeDeEscalate(newDeEsc)]);
         }
@@ -339,7 +338,6 @@ export function DueDetailForm({
   };
 
   const handleSavePharmacistEval = () => {
-    if (!due._rowIndex) return;
     const now = nowBkkIso();
     const today = todayBkk();
 
@@ -362,43 +360,39 @@ export function DueDetailForm({
 
     const cascadeUpdates: Array<{
       tabName: 'DUE' | 'DeEscalate' | 'Continuation';
-      rowIndex: number;
+      keyValue: string;
       rowValues: string[];
     }> = [
       {
         tabName: 'DUE',
-        rowIndex: due._rowIndex,
+        keyValue: due.due_id,
         rowValues: serializeDue(updatedDue),
       },
     ];
 
     for (const de of subFormsToCancel.deEscalatesToCancel) {
-      if (de._rowIndex) {
-        cascadeUpdates.push({
-          tabName: 'DeEscalate',
-          rowIndex: de._rowIndex,
-          rowValues: serializeDeEscalate({
-            ...de,
-            status: 'not_needed',
-            updated_by: currentUser.user_id,
-            updated_at: now,
-          }),
-        });
-      }
+      cascadeUpdates.push({
+        tabName: 'DeEscalate',
+        keyValue: de.deesc_id,
+        rowValues: serializeDeEscalate({
+          ...de,
+          status: 'not_needed',
+          updated_by: currentUser.user_id,
+          updated_at: now,
+        }),
+      });
     }
     for (const ct of subFormsToCancel.continuationsToCancel) {
-      if (ct._rowIndex) {
-        cascadeUpdates.push({
-          tabName: 'Continuation',
-          rowIndex: ct._rowIndex,
-          rowValues: serializeContinuation({
-            ...ct,
-            status: 'not_needed',
-            updated_by: currentUser.user_id,
-            updated_at: now,
-          }),
-        });
-      }
+      cascadeUpdates.push({
+        tabName: 'Continuation',
+        keyValue: ct.cont_id,
+        rowValues: serializeContinuation({
+          ...ct,
+          status: 'not_needed',
+          updated_by: currentUser.user_id,
+          updated_at: now,
+        }),
+      });
     }
 
     const cancelCount =
@@ -409,7 +403,7 @@ export function DueDetailForm({
       title: 'ยืนยันบันทึกผลการประเมิน / วันหยุดยา (เภสัชกร)',
       actionDescription: `บันทึกผลการประเมินและติดตามการรักษาสำหรับใบ DUE ${due.due_id}`,
       targetSheet:
-        cancelCount > 0 ? 'DUE, DeEscalate / Continuation' : `DUE (แถวที่ ${due._rowIndex})`,
+        cancelCount > 0 ? 'DUE, DeEscalate / Continuation' : `DUE (${due.due_id})`,
       affectedCount: cascadeUpdates.length,
       detailLines: [
         ...(form.stop_date

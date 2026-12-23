@@ -23,15 +23,12 @@ import { DueDetailForm } from './components/DueDetailForm';
 import { DueListView } from './components/DueListView';
 import { UsersView } from './components/UsersView';
 import {
-  clearAccessToken,
-  fetchGoogleUserProfile,
-  getAccessToken,
-  getConfiguredSpreadsheetId,
-  hasValidAccessToken,
-  initGoogleAuth,
-  revokeAccessToken,
-} from './services/googleAuth';
-import type { GoogleUserProfile } from './services/googleAuth';
+  DEFAULT_SPREADSHEET_ID,
+  clearSession,
+  getSessionToken,
+  loginWithEmailPassword,
+  logoutSession,
+} from './services/gasApi';
 import { loadAllDatabaseTabs } from './services/sheetsDb';
 import type { DatabaseSnapshot, PendingMutation, UserRecord } from './types/due';
 import { isOverdue } from './utils/clinical';
@@ -53,8 +50,7 @@ export default function App() {
   const [route, setRoute] = useState(parseHash);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
-  const [authReady, setAuthReady] = useState(false);
-  const [profile, setProfile] = useState<GoogleUserProfile | null>(null);
+  const [currentUser, setCurrentUser] = useState<UserRecord | null>(null);
   const [db, setDb] = useState<DatabaseSnapshot | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -77,42 +73,23 @@ export default function App() {
     setMobileMenuOpen(false);
   };
 
-  // Initialize GSI script once loaded
-  useEffect(() => {
-    const tryInit = () => {
-      if (window.google?.accounts?.oauth2) {
-        initGoogleAuth();
-        return true;
-      }
-      return false;
-    };
-    if (tryInit()) return;
-    const timer = window.setInterval(() => {
-      if (tryInit()) window.clearInterval(timer);
-    }, 300);
-    return () => window.clearInterval(timer);
-  }, []);
-
   const refreshData = useCallback(async () => {
-    if (!hasValidAccessToken()) {
-      setAuthReady(false);
+    if (!getSessionToken()) {
+      setCurrentUser(null);
+      setDb(null);
       return;
     }
     setLoading(true);
     setError(null);
     try {
-      const [userProf, snapshot] = await Promise.all([
-        fetchGoogleUserProfile(),
-        loadAllDatabaseTabs(),
-      ]);
-      setProfile(userProf);
+      const { user, snapshot } = await loadAllDatabaseTabs();
+      setCurrentUser(user);
       setDb(snapshot);
-      setAuthReady(true);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes('401') || msg.includes('Not authenticated')) {
-        clearAccessToken();
-        setAuthReady(false);
+      if (!getSessionToken() || msg.includes('UNAUTHORIZED') || msg.includes('เซสชันหมดอายุ')) {
+        clearSession();
+        setCurrentUser(null);
         setDb(null);
       }
       setError(msg);
@@ -121,23 +98,26 @@ export default function App() {
     }
   }, []);
 
-  const handleSignIn = async () => {
+  const handleLogin = async (email: string, password: string) => {
     setLoading(true);
     setError(null);
     try {
-      await getAccessToken({ interactive: true });
+      const { user } = await loginWithEmailPassword(email, password);
+      setCurrentUser(user);
       await refreshData();
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      clearSession();
+      setCurrentUser(null);
+      setDb(null);
       setError(msg);
       setLoading(false);
     }
   };
 
-  const handleSignOut = () => {
-    revokeAccessToken();
-    setAuthReady(false);
-    setProfile(null);
+  const handleSignOut = async () => {
+    await logoutSession();
+    setCurrentUser(null);
     setDb(null);
     setError(null);
   };
@@ -154,9 +134,9 @@ export default function App() {
       await refreshData();
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes('401')) {
-        clearAccessToken();
-        setAuthReady(false);
+      if (!getSessionToken() || msg.includes('UNAUTHORIZED') || msg.includes('เซสชันหมดอายุ')) {
+        clearSession();
+        setCurrentUser(null);
         setDb(null);
       }
       setError(msg);
@@ -165,13 +145,6 @@ export default function App() {
       setMutating(false);
     }
   };
-
-  // Match signed-in Google email to Users tab
-  const currentUser: UserRecord | null = useMemo(() => {
-    if (!db || !profile?.email) return null;
-    const email = profile.email.trim().toLowerCase();
-    return db.users.find((u) => u.active && u.email === email) || null;
-  }, [db, profile]);
 
   // Live pending/overdue counts for sidebar badges
   const badgeCounts = useMemo(() => {
@@ -212,50 +185,9 @@ export default function App() {
     return { due, dueOverdue, deesc, cont, reviewRules };
   }, [db, currentUser]);
 
-  // Unauthenticated -> Auth Gate (never displays mock data)
-  if (!authReady || !db) {
-    return <AuthGate loading={loading} error={error} onSignIn={handleSignIn} />;
-  }
-
-  // Signed in to Google, but email not registered in Users tab
-  if (!currentUser) {
-    return (
-      <main className="auth-page">
-        <div className="auth-card">
-          <div className="auth-header">
-            <div className="auth-logo">
-              <AlertCircle size={26} />
-            </div>
-            <div>
-              <h1 style={{ fontSize: '1.2rem' }}>ยังไม่พบสิทธิ์การใช้งานในระบบ DUE</h1>
-              <p style={{ fontSize: '0.88rem', color: 'var(--text-secondary)' }}>
-                อีเมลที่เข้าสู่ระบบ: <strong className="mono">{profile?.email}</strong>
-              </p>
-            </div>
-          </div>
-          <p style={{ fontSize: '0.92rem', color: 'var(--text-secondary)', marginBottom: 18 }}>
-            กรุณาติดต่อเภสัชกร (ผู้ดูแลระบบ) เพื่อเพิ่มอีเมล <strong className="mono">{profile?.email}</strong>{' '}
-            ลงในแท็บ <span className="mono">Users</span> ของไฟล์ Google Sheet{' '}
-            <a
-              href={`https://docs.google.com/spreadsheets/d/${getConfiguredSpreadsheetId()}/edit`}
-              target="_blank"
-              rel="noreferrer"
-            >
-              DUE databse
-            </a>{' '}
-            แล้วกดโหลดข้อมูลใหม่
-          </p>
-          <div style={{ display: 'flex', gap: 10 }}>
-            <button type="button" className="btn btn-primary" onClick={refreshData}>
-              <RefreshCw size={16} /> ลองโหลดใหม่
-            </button>
-            <button type="button" className="btn" onClick={handleSignOut}>
-              <LogOut size={16} /> ออกจากระบบ
-            </button>
-          </div>
-        </div>
-      </main>
-    );
+  // Unauthenticated -> Email/Password Login Screen
+  if (!currentUser || !db) {
+    return <AuthGate loading={loading} error={error} onLogin={handleLogin} />;
   }
 
   const selectedDue =
@@ -425,15 +357,17 @@ export default function App() {
           </div>
 
           <div className="topbar-actions">
-            <a
-              href={`https://docs.google.com/spreadsheets/d/${getConfiguredSpreadsheetId()}/edit`}
-              target="_blank"
-              rel="noreferrer"
-              className="btn btn-sm"
-            >
-              <Activity size={15} />
-              เปิด Google Sheet
-            </a>
+            {currentUser.role === 'pharmacist' && (
+              <a
+                href={`https://docs.google.com/spreadsheets/d/${DEFAULT_SPREADSHEET_ID}/edit`}
+                target="_blank"
+                rel="noreferrer"
+                className="btn btn-sm"
+              >
+                <Activity size={15} />
+                เปิด Google Sheet
+              </a>
+            )}
             <button
               id="btn-refresh-data"
               type="button"

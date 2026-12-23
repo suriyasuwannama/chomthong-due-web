@@ -84,7 +84,6 @@ export function DeEscalateView({
 
     const handleSave = (submitMode: 'draft' | 'filled') => {
       setError('');
-      if (!draft._rowIndex) return;
 
       if (submitMode === 'filled') {
         if (!draft.action_type) {
@@ -124,14 +123,14 @@ export function DeEscalateView({
       onRequestMutation({
         title: submitMode === 'filled' ? 'ยืนยันส่งใบ De-escalate' : 'ยืนยันบันทึกร่างใบ De-escalate',
         actionDescription: `บันทึกใบ De-escalate ${draft.deesc_id} (อ้างอิง DUE ${draft.due_id} — ${parent?.drug || ''})`,
-        targetSheet: `DeEscalate (แถวที่ ${draft._rowIndex})`,
+        targetSheet: `DeEscalate (${draft.deesc_id})`,
         affectedCount: 1,
         detailLines: [
           `ผู้กรอกจริง: ${currentUser.name}`,
           `สถานะใหม่: ${submitMode === 'filled' ? 'กรอกแล้ว (filled)' : 'ร่าง (draft)'}`,
         ],
         execute: async () => {
-          await updateSheetRow('DeEscalate', draft._rowIndex!, serializeDeEscalate(updated));
+          await updateSheetRow('DeEscalate', draft.deesc_id, serializeDeEscalate(updated));
           setSelectedId(null);
           setDraft(null);
         },

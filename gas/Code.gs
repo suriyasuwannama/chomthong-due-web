@@ -1,0 +1,683 @@
+/**
+ * ระบบประเมินการใช้ยาต้านจุลชีพควบคุม (DUE) — โรงพยาบาลจอมทอง
+ * Google Apps Script Backend API (ผูกกับ Google Sheet "DUE databse")
+ *
+ * วิธีติดตั้ง / Deploy:
+ * 1. เปิด Google Sheet "DUE databse" -> ส่วนขยาย (Extensions) -> Apps Script
+ * 2. วางโค้ดไฟล์นี้ทั้งหมดแทนที่ของเดิมใน Code.gs แล้วกดบันทึก (Ctrl+S)
+ * 3. กด "ทำให้ใช้งานได้" (Deploy) -> "การทำให้ใช้งานได้รายการใหม่" (New deployment)
+ *    - เลือกประเภท: เว็บแอป (Web app)
+ *    - ดำเนินการในชื่อ (Execute as): ฉัน (Me)
+ *    - ผู้ที่มีสิทธิ์เข้าถึง (Who has access): ทุกคน (Anyone)
+ * 4. คัดลอก URL เว็บแอป (https://script.google.com/macros/s/.../exec) ไปตั้งค่าที่ GitHub Variable: VITE_GAS_API_URL
+ */
+
+const SPREADSHEET_ID = '1npsfhQj-XztkkWlg32NCo0ztpJWUYS8t86vC9omD-L8';
+const SESSION_TTL_SECONDS = 21600; // 6 ชั่วโมง (ค่าสูงสุดของ CacheService)
+const MASTER_CACHE_TTL_SECONDS = 300; // แคช Master Data 5 นาที
+
+const TABS = {
+  USERS: 'Users',
+  PATIENTS: 'Patients',
+  DUE: 'DUE',
+  CULTURES: 'Cultures',
+  ORGANISMS: 'Organisms',
+  INDICATIONS: 'IndicationOptions',
+  DOSE_RULES: 'DoseRules',
+  DEESCALATE: 'DeEscalate',
+  CONTINUATION: 'Continuation',
+};
+
+const KEY_COL_BY_TAB = {
+  Users: 0,
+  Patients: 0,
+  DUE: 0,
+  Cultures: 0,
+  Organisms: 0,
+  IndicationOptions: 0,
+  DoseRules: 0,
+  DeEscalate: 0,
+  Continuation: 0,
+};
+
+function getSpreadsheet_() {
+  try {
+    const active = SpreadsheetApp.getActiveSpreadsheet();
+    if (active) return active;
+  } catch (err) {
+    // fallback to openById
+  }
+  return SpreadsheetApp.openById(SPREADSHEET_ID);
+}
+
+function jsonOut_(obj) {
+  return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(
+    ContentService.MimeType.JSON
+  );
+}
+
+function doGet() {
+  return jsonOut_({
+    ok: true,
+    service: 'Chomthong Hospital DUE Backend API',
+    version: '2.0',
+    spreadsheetId: SPREADSHEET_ID,
+  });
+}
+
+/**
+ * รับคำขอแบบ POST (Content-Type: text/plain เพื่อหลีกเลี่ยง CORS preflight จาก GitHub Pages)
+ */
+function doPost(e) {
+  try {
+    const raw = e && e.postData && e.postData.contents ? e.postData.contents : '{}';
+    const body = JSON.parse(raw);
+    const action = String(body.action || '').trim();
+
+    if (action === 'ping') {
+      return jsonOut_({ ok: true, service: 'Chomthong Hospital DUE Backend API' });
+    }
+    if (action === 'login') {
+      return jsonOut_(handleLogin_(body));
+    }
+    if (action === 'logout') {
+      return jsonOut_(handleLogout_(body));
+    }
+
+    // ทุก action อื่นต้องมี Session Token ที่ถูกต้อง
+    const session = verifySession_(body.token);
+    if (!session) {
+      return jsonOut_({
+        ok: false,
+        code: 'UNAUTHORIZED',
+        error: 'เซสชันหมดอายุหรือยังไม่ได้เข้าสู่ระบบ กรุณาเข้าสู่ระบบใหม่อีกครั้ง',
+      });
+    }
+
+    switch (action) {
+      case 'bootstrap':
+        return jsonOut_(handleBootstrap_(session));
+      case 'appendRows':
+        return jsonOut_(handleAppendRows_(session, body));
+      case 'updateRow':
+        return jsonOut_(handleUpdateRow_(session, body));
+      case 'batchUpdate':
+        return jsonOut_(handleBatchUpdate_(session, body));
+      case 'createUser':
+        return jsonOut_(handleCreateUser_(session, body));
+      case 'updateUser':
+        return jsonOut_(handleUpdateUser_(session, body));
+      default:
+        return jsonOut_({ ok: false, error: 'ไม่รองรับคำสั่ง: ' + action });
+    }
+  } catch (err) {
+    return jsonOut_({
+      ok: false,
+      error: err && err.message ? err.message : String(err),
+    });
+  }
+}
+
+/* ==================== Password & Session Helpers ==================== */
+
+function sha256Hex_(text) {
+  const bytes = Utilities.computeDigest(
+    Utilities.DigestAlgorithm.SHA_256,
+    text,
+    Utilities.Charset.UTF_8
+  );
+  return bytes
+    .map(function (b) {
+      const v = b < 0 ? b + 256 : b;
+      return ('0' + v.toString(16)).slice(-2);
+    })
+    .join('');
+}
+
+function hashPassword_(plain) {
+  const salt = Utilities.getUuid().replace(/-/g, '').slice(0, 16);
+  const digest = sha256Hex_(salt + ':' + plain);
+  return 'sha256:' + salt + ':' + digest;
+}
+
+function verifyPassword_(plain, stored) {
+  const s = String(stored || '');
+  if (!s || !plain) return { ok: false, needsUpgrade: false };
+  if (s.indexOf('sha256:') === 0) {
+    const parts = s.split(':');
+    if (parts.length !== 3) return { ok: false, needsUpgrade: false };
+    const expected = sha256Hex_(parts[1] + ':' + plain);
+    return { ok: expected === parts[2], needsUpgrade: false };
+  }
+  // รองรับรหัสผ่านข้อความธรรมดาที่เภสัชกรพิมพ์ลงในชีต แล้วอัปเกรดเป็น SHA-256 อัตโนมัติเมื่อล็อกอินสำเร็จ
+  return { ok: plain === s, needsUpgrade: plain === s };
+}
+
+function sessionKey_(token) {
+  return 'due_sess_' + String(token || '');
+}
+
+function verifySession_(token) {
+  if (!token) return null;
+  const cache = CacheService.getScriptCache();
+  const raw = cache.get(sessionKey_(token));
+  if (!raw) return null;
+  try {
+    const sess = JSON.parse(raw);
+    // ตรวจสอบซ้ำว่าบัญชียัง active อยู่
+    const users = readUsersInternal_();
+    const current = users.find(function (u) {
+      return u.user_id === sess.user_id && u.active;
+    });
+    if (!current) {
+      cache.remove(sessionKey_(token));
+      return null;
+    }
+    return {
+      user_id: current.user_id,
+      email: current.email,
+      name: current.name,
+      role: current.role,
+      line_id: current.line_id,
+      active: current.active,
+    };
+  } catch (err) {
+    return null;
+  }
+}
+
+/* ==================== Users Sheet Helper (7 columns) ==================== */
+/**
+ * โครงสร้างแท็บ Users (รองรับทั้ง 7 คอลัมน์ที่มี password ที่คอลัมน์ C):
+ * A: user_id | B: email | C: password | D: name | E: role | F: line_id | G: active
+ */
+function readUsersInternal_() {
+  const sheet = getSpreadsheet_().getSheetByName(TABS.USERS);
+  if (!sheet) throw new Error('ไม่พบแท็บ Users ใน Google Sheet');
+  const values = sheet.getDataRange().getDisplayValues();
+  if (values.length <= 1) return [];
+
+  const header = values[0].map(function (h) {
+    return String(h || '').trim().toLowerCase();
+  });
+  const hasPasswordCol = header.indexOf('password') === 2;
+
+  const list = [];
+  for (var i = 1; i < values.length; i++) {
+    var r = values[i];
+    if (!r[0] && !r[1]) continue;
+    var userId = String(r[0] || '').trim();
+    var email = String(r[1] || '').trim().toLowerCase();
+    var password = hasPasswordCol ? String(r[2] || '').trim() : '';
+    var name = String((hasPasswordCol ? r[3] : r[2]) || '').trim();
+    var role = String((hasPasswordCol ? r[4] : r[3]) || 'doctor').trim();
+    var lineId = String((hasPasswordCol ? r[5] : r[4]) || '').trim();
+    var activeStr = String((hasPasswordCol ? r[6] : r[5]) || 'TRUE').trim().toUpperCase();
+    list.push({
+      rowIndex: i + 1,
+      hasPasswordCol: hasPasswordCol,
+      user_id: userId,
+      email: email,
+      password: password,
+      name: name,
+      role: role,
+      line_id: lineId,
+      active: activeStr !== 'FALSE',
+    });
+  }
+  return list;
+}
+
+function handleLogin_(body) {
+  const identifier = String(body.email || body.identifier || '').trim().toLowerCase();
+  const password = String(body.password || '');
+  if (!identifier || !password) {
+    return { ok: false, error: 'กรุณากรอกอีเมล (หรือรหัสผู้ใช้) และรหัสผ่าน' };
+  }
+
+  const users = readUsersInternal_();
+  const matched = users.find(function (u) {
+    return (
+      u.email === identifier ||
+      u.user_id.toLowerCase() === identifier
+    );
+  });
+
+  if (!matched) {
+    return { ok: false, error: 'ไม่พบบัญชีผู้ใช้งานนี้ในระบบ' };
+  }
+  if (!matched.active) {
+    return { ok: false, error: 'บัญชีนี้ถูกปิดการใช้งาน กรุณาติดต่อเภสัชกรผู้ดูแลระบบ' };
+  }
+
+  const check = verifyPassword_(password, matched.password);
+  if (!check.ok) {
+    return { ok: false, error: 'อีเมลหรือรหัสผ่านไม่ถูกต้อง' };
+  }
+
+  // อัปเกรดรหัสผ่านข้อความธรรมดาเป็น SHA-256 อัตโนมัติ (ปลอดภัย ไม่ทิ้ง plaintext ในชีต)
+  if (check.needsUpgrade && matched.hasPasswordCol) {
+    try {
+      const lock = LockService.getScriptLock();
+      if (lock.tryLock(5000)) {
+        const sheet = getSpreadsheet_().getSheetByName(TABS.USERS);
+        sheet.getRange(matched.rowIndex, 3).setNumberFormat('@').setValue(hashPassword_(password));
+        lock.releaseLock();
+      }
+    } catch (upgradeErr) {
+      // ไม่ขวางการล็อกอินหากอัปเกรดไม่สำเร็จชั่วคราว
+    }
+  }
+
+  const token = Utilities.getUuid().replace(/-/g, '') + Utilities.getUuid().replace(/-/g, '');
+  const publicUser = {
+    user_id: matched.user_id,
+    email: matched.email,
+    name: matched.name,
+    role: matched.role,
+    line_id: matched.line_id,
+    active: matched.active,
+  };
+
+  CacheService.getScriptCache().put(
+    sessionKey_(token),
+    JSON.stringify(publicUser),
+    SESSION_TTL_SECONDS
+  );
+
+  return {
+    ok: true,
+    token: token,
+    user: publicUser,
+  };
+}
+
+function handleLogout_(body) {
+  if (body.token) {
+    CacheService.getScriptCache().remove(sessionKey_(body.token));
+  }
+  return { ok: true };
+}
+
+/* ==================== Read / Bootstrap (Server-side Role Filtering) ==================== */
+
+function readTabDisplayValues_(tabName) {
+  const sheet = getSpreadsheet_().getSheetByName(tabName);
+  if (!sheet) return [];
+  return sheet.getDataRange().getDisplayValues();
+}
+
+function getCachedMasterData_() {
+  const cache = CacheService.getScriptCache();
+  const cached = cache.get('due_master_v1');
+  if (cached) {
+    try {
+      return JSON.parse(cached);
+    } catch (err) {
+      // fall through
+    }
+  }
+  const data = {
+    Organisms: readTabDisplayValues_(TABS.ORGANISMS),
+    IndicationOptions: readTabDisplayValues_(TABS.INDICATIONS),
+    DoseRules: readTabDisplayValues_(TABS.DOSE_RULES),
+  };
+  try {
+    const serialized = JSON.stringify(data);
+    if (serialized.length < 95000) {
+      cache.put('due_master_v1', serialized, MASTER_CACHE_TTL_SECONDS);
+    }
+  } catch (err) {
+    // ignore cache overflow
+  }
+  return data;
+}
+
+function invalidateMasterCache_() {
+  CacheService.getScriptCache().remove('due_master_v1');
+}
+
+function handleBootstrap_(session) {
+  const isDoctor = session.role === 'doctor';
+  const allUsers = readUsersInternal_();
+
+  // NEVER send password column to client!
+  const usersRows = [['user_id', 'email', 'name', 'role', 'line_id', 'active']];
+  allUsers.forEach(function (u) {
+    usersRows.push([
+      u.user_id,
+      session.role === 'pharmacist' || u.user_id === session.user_id ? u.email : '',
+      u.name,
+      u.role,
+      session.role === 'pharmacist' ? u.line_id : '',
+      u.active ? 'TRUE' : 'FALSE',
+    ]);
+  });
+
+  const dueAll = readTabDisplayValues_(TABS.DUE);
+  const patientsAll = readTabDisplayValues_(TABS.PATIENTS);
+  const culturesAll = readTabDisplayValues_(TABS.CULTURES);
+  const deEscAll = readTabDisplayValues_(TABS.DEESCALATE);
+  const contAll = readTabDisplayValues_(TABS.CONTINUATION);
+  const master = getCachedMasterData_();
+
+  if (!isDoctor) {
+    return {
+      ok: true,
+      user: session,
+      tables: {
+        Users: usersRows,
+        Patients: patientsAll,
+        DUE: dueAll,
+        Cultures: culturesAll,
+        Organisms: master.Organisms,
+        IndicationOptions: master.IndicationOptions,
+        DoseRules: master.DoseRules,
+        DeEscalate: deEscAll,
+        Continuation: contAll,
+      },
+    };
+  }
+
+  // แพทย์: กรองข้อมูลฝั่งเซิร์ฟเวอร์ให้เห็นเฉพาะใบของตัวเองเท่านั้น
+  const allowedDueIds = {};
+  const allowedHns = {};
+
+  const dueFiltered = dueAll.length > 0 ? [dueAll[0]] : [];
+  for (var i = 1; i < dueAll.length; i++) {
+    var row = dueAll[i];
+    var docId = String(row[6] || '').trim();
+    var fillStatus = String(row[42] || '').trim();
+    if (docId === session.user_id && fillStatus !== 'deleted') {
+      dueFiltered.push(row);
+      allowedDueIds[String(row[0] || '').trim()] = true;
+      allowedHns[String(row[4] || '').trim()] = true;
+    }
+  }
+
+  const filterBySet = function (allRows, colIdx, allowedMap) {
+    const out = allRows.length > 0 ? [allRows[0]] : [];
+    for (var k = 1; k < allRows.length; k++) {
+      var key = String(allRows[k][colIdx] || '').trim();
+      if (allowedMap[key]) out.push(allRows[k]);
+    }
+    return out;
+  };
+
+  return {
+    ok: true,
+    user: session,
+    tables: {
+      Users: usersRows,
+      Patients: filterBySet(patientsAll, 0, allowedHns),
+      DUE: dueFiltered,
+      Cultures: filterBySet(culturesAll, 1, allowedDueIds),
+      Organisms: master.Organisms,
+      IndicationOptions: master.IndicationOptions,
+      DoseRules: master.DoseRules,
+      DeEscalate: filterBySet(deEscAll, 1, allowedDueIds),
+      Continuation: filterBySet(contAll, 1, allowedDueIds),
+    },
+  };
+}
+
+/* ==================== Write Operations (with ScriptLock & RBAC) ==================== */
+
+function assertCanAppend_(session, tabName) {
+  if (session.role === 'pharmacist') return;
+  // แพทย์และพยาบาลสามารถให้ระบบสร้างใบ De-escalate อัตโนมัติตอนส่งใบ DUE Empirical ได้
+  if (tabName === TABS.DEESCALATE && (session.role === 'doctor' || session.role === 'nurse')) {
+    return;
+  }
+  throw new Error('ไม่มีสิทธิ์เพิ่มข้อมูลในแท็บ ' + tabName);
+}
+
+function assertCanUpdateRow_(session, tabName, existingRow) {
+  if (session.role === 'pharmacist') return;
+  if (session.role === 'nurse') {
+    if (tabName === TABS.DUE || tabName === TABS.DEESCALATE || tabName === TABS.CONTINUATION) {
+      return;
+    }
+    throw new Error('พยาบาลไม่มีสิทธิ์แก้ไขแท็บ ' + tabName);
+  }
+  // Doctor: only own DUE / DeEscalate / Continuation
+  if (tabName === TABS.DUE) {
+    if (String(existingRow[6] || '').trim() !== session.user_id) {
+      throw new Error('แพทย์แก้ไขได้เฉพาะใบ DUE ของตนเองเท่านั้น');
+    }
+    return;
+  }
+  if (tabName === TABS.DEESCALATE || tabName === TABS.CONTINUATION) {
+    var parentDueId = String(existingRow[1] || '').trim();
+    var dues = readTabDisplayValues_(TABS.DUE);
+    var owns = false;
+    for (var i = 1; i < dues.length; i++) {
+      if (
+        String(dues[i][0] || '').trim() === parentDueId &&
+        String(dues[i][6] || '').trim() === session.user_id
+      ) {
+        owns = true;
+        break;
+      }
+    }
+    if (!owns) throw new Error('แพทย์แก้ไขได้เฉพาะใบงานของตนเองเท่านั้น');
+    return;
+  }
+  throw new Error('ไม่มีสิทธิ์แก้ไขแท็บ ' + tabName);
+}
+
+function writeRowPreservingText_(sheet, rowNum, rowValues) {
+  const range = sheet.getRange(rowNum, 1, 1, rowValues.length);
+  range.setNumberFormat('@');
+  range.setValues([rowValues.map(function (v) { return v === null || v === undefined ? '' : String(v); })]);
+}
+
+function handleAppendRows_(session, body) {
+  const tabName = String(body.tabName || '').trim();
+  const rows = body.rows;
+  if (!tabName || !Array.isArray(rows) || rows.length === 0) {
+    throw new Error('ข้อมูลไม่ครบถ้วนสำหรับ appendRows');
+  }
+  if (tabName === TABS.USERS) {
+    throw new Error('กรุณาใช้คำสั่ง createUser สำหรับเพิ่มผู้ใช้งาน');
+  }
+  assertCanAppend_(session, tabName);
+
+  const lock = LockService.getScriptLock();
+  lock.waitLock(15000);
+  try {
+    const sheet = getSpreadsheet_().getSheetByName(tabName);
+    if (!sheet) throw new Error('ไม่พบแท็บ ' + tabName);
+    const startRow = sheet.getLastRow() + 1;
+    const width = rows[0].length;
+    const normalized = rows.map(function (r) {
+      return r.map(function (v) {
+        return v === null || v === undefined ? '' : String(v);
+      });
+    });
+    const range = sheet.getRange(startRow, 1, normalized.length, width);
+    range.setNumberFormat('@');
+    range.setValues(normalized);
+    if (tabName === TABS.DOSE_RULES || tabName === TABS.ORGANISMS || tabName === TABS.INDICATIONS) {
+      invalidateMasterCache_();
+    }
+    return { ok: true, appended: normalized.length };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function findRowByKey_(sheet, keyColIdx, keyValue) {
+  const values = sheet.getDataRange().getDisplayValues();
+  for (var i = 1; i < values.length; i++) {
+    if (String(values[i][keyColIdx] || '').trim() === String(keyValue).trim()) {
+      return { rowNum: i + 1, rowData: values[i] };
+    }
+  }
+  return null;
+}
+
+function handleUpdateRow_(session, body) {
+  const tabName = String(body.tabName || '').trim();
+  const keyValue = String(body.keyValue || '').trim();
+  const rowValues = body.rowValues;
+  if (!tabName || !keyValue || !Array.isArray(rowValues)) {
+    throw new Error('ข้อมูลไม่ครบถ้วนสำหรับ updateRow');
+  }
+  if (tabName === TABS.USERS) {
+    throw new Error('กรุณาใช้คำสั่ง updateUser สำหรับแก้ไขผู้ใช้งาน');
+  }
+
+  const lock = LockService.getScriptLock();
+  lock.waitLock(15000);
+  try {
+    const sheet = getSpreadsheet_().getSheetByName(tabName);
+    if (!sheet) throw new Error('ไม่พบแท็บ ' + tabName);
+    const keyCol = KEY_COL_BY_TAB[tabName] || 0;
+    const found = findRowByKey_(sheet, keyCol, keyValue);
+    if (!found) throw new Error('ไม่พบรายการรหัส ' + keyValue + ' ในแท็บ ' + tabName);
+
+    assertCanUpdateRow_(session, tabName, found.rowData);
+
+    // ป้องกันแพทย์/พยาบาลแก้ไขฟิลด์ของเภสัชกร (stop_date, outcome, eval_*) ใน DUE
+    var finalValues = rowValues.slice();
+    if (tabName === TABS.DUE && session.role !== 'pharmacist') {
+      // คอลัมน์ 33..41 (stop_date .. pharmacist_note) และ 43 (eval_status) ให้คงค่าเดิมจากฝั่งเซิร์ฟเวอร์ ยกเว้นค่าเริ่มต้น eval_indication/eval_dose ที่ยังไม่เคยถูกประเมิน
+      if (String(found.rowData[43] || '').trim() === 'evaluated') {
+        for (var c = 33; c <= 41; c++) {
+          finalValues[c] = found.rowData[c] || '';
+        }
+        finalValues[43] = found.rowData[43] || 'evaluated';
+      } else {
+        finalValues[33] = found.rowData[33] || '';
+        finalValues[34] = found.rowData[34] || '';
+        finalValues[35] = found.rowData[35] || '';
+        finalValues[38] = found.rowData[38] || '';
+        finalValues[39] = found.rowData[39] || '';
+        finalValues[40] = found.rowData[40] || '';
+        finalValues[41] = found.rowData[41] || '';
+        finalValues[43] = found.rowData[43] || 'pending';
+      }
+      // ห้ามแพทย์/พยาบาล soft delete
+      if (finalValues[42] === 'deleted') {
+        throw new Error('เฉพาะเภสัชกรเท่านั้นที่สามารถลบใบ DUE ได้');
+      }
+    }
+
+    writeRowPreservingText_(sheet, found.rowNum, finalValues);
+    if (tabName === TABS.DOSE_RULES || tabName === TABS.ORGANISMS || tabName === TABS.INDICATIONS) {
+      invalidateMasterCache_();
+    }
+    return { ok: true, updated: 1 };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function handleBatchUpdate_(session, body) {
+  const updates = body.updates;
+  if (!Array.isArray(updates) || updates.length === 0) {
+    throw new Error('ไม่มีรายการสำหรับ batchUpdate');
+  }
+  const lock = LockService.getScriptLock();
+  lock.waitLock(15000);
+  try {
+    var count = 0;
+    for (var i = 0; i < updates.length; i++) {
+      var u = updates[i];
+      var tabName = String(u.tabName || '').trim();
+      var keyValue = String(u.keyValue || '').trim();
+      if (tabName === TABS.USERS) throw new Error('ไม่อนุญาตแก้ไข Users ผ่าน batchUpdate');
+      var sheet = getSpreadsheet_().getSheetByName(tabName);
+      if (!sheet) throw new Error('ไม่พบแท็บ ' + tabName);
+      var found = findRowByKey_(sheet, KEY_COL_BY_TAB[tabName] || 0, keyValue);
+      if (!found) throw new Error('ไม่พบรายการรหัส ' + keyValue + ' ในแท็บ ' + tabName);
+      assertCanUpdateRow_(session, tabName, found.rowData);
+      writeRowPreservingText_(sheet, found.rowNum, u.rowValues);
+      count++;
+    }
+    return { ok: true, updated: count };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/* ==================== Pharmacist User Management (with SHA-256) ==================== */
+
+function handleCreateUser_(session, body) {
+  if (session.role !== 'pharmacist') {
+    throw new Error('เฉพาะเภสัชกรเท่านั้นที่สามารถเพิ่มผู้ใช้งานได้');
+  }
+  const u = body.user || {};
+  const userId = String(u.user_id || '').trim();
+  const email = String(u.email || '').trim().toLowerCase();
+  const password = String(body.password || '').trim();
+  const name = String(u.name || '').trim();
+  const role = String(u.role || 'doctor').trim();
+  const lineId = String(u.line_id || '').trim();
+  const active = u.active !== false;
+
+  if (!userId || !email || !password || !name) {
+    throw new Error('กรุณากรอก รหัสผู้ใช้, อีเมล, รหัสผ่าน และชื่อ-นามสกุล ให้ครบถ้วน');
+  }
+
+  const lock = LockService.getScriptLock();
+  lock.waitLock(15000);
+  try {
+    const existing = readUsersInternal_();
+    if (existing.some(function (x) { return x.user_id === userId || x.email === email; })) {
+      throw new Error('รหัสผู้ใช้หรืออีเมลนี้มีอยู่ในระบบแล้ว');
+    }
+    const sheet = getSpreadsheet_().getSheetByName(TABS.USERS);
+    const nextRow = sheet.getLastRow() + 1;
+    writeRowPreservingText_(sheet, nextRow, [
+      userId,
+      email,
+      hashPassword_(password),
+      name,
+      role,
+      lineId,
+      active ? 'TRUE' : 'FALSE',
+    ]);
+    return { ok: true };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function handleUpdateUser_(session, body) {
+  if (session.role !== 'pharmacist') {
+    throw new Error('เฉพาะเภสัชกรเท่านั้นที่สามารถแก้ไขผู้ใช้งานได้');
+  }
+  const userId = String(body.user_id || '').trim();
+  if (!userId) throw new Error('ไม่ระบุ user_id');
+
+  const lock = LockService.getScriptLock();
+  lock.waitLock(15000);
+  try {
+    const existing = readUsersInternal_();
+    const found = existing.find(function (x) { return x.user_id === userId; });
+    if (!found) throw new Error('ไม่พบผู้ใช้งาน ' + userId);
+
+    const newEmail = body.email !== undefined ? String(body.email).trim().toLowerCase() : found.email;
+    const newPass = body.newPassword ? hashPassword_(String(body.newPassword).trim()) : found.password;
+    const newName = body.name !== undefined ? String(body.name).trim() : found.name;
+    const newRole = body.role !== undefined ? String(body.role).trim() : found.role;
+    const newLineId = body.line_id !== undefined ? String(body.line_id).trim() : found.line_id;
+    const newActive = body.active !== undefined ? Boolean(body.active) : found.active;
+
+    const sheet = getSpreadsheet_().getSheetByName(TABS.USERS);
+    writeRowPreservingText_(sheet, found.rowIndex, [
+      found.user_id,
+      newEmail,
+      newPass,
+      newName,
+      newRole,
+      newLineId,
+      newActive ? 'TRUE' : 'FALSE',
+    ]);
+    return { ok: true };
+  } finally {
+    lock.releaseLock();
+  }
+}

@@ -118,7 +118,6 @@ export function ContinuationView({
 
     const handleSave = (submitMode: 'draft' | 'filled') => {
       setError('');
-      if (!draft._rowIndex) return;
       if (submitMode === 'filled') {
         if (!draft.clinical_status.trim() || !draft.continue_reason.trim()) {
           setError('กรุณากรอกอาการทางคลินิกปัจจุบัน และเหตุผลความจำเป็นในการใช้ยาต่อ');
@@ -139,10 +138,10 @@ export function ContinuationView({
       onRequestMutation({
         title: submitMode === 'filled' ? 'ยืนยันส่งใบขอใช้ยาต่อ' : 'ยืนยันบันทึกร่างใบขอใช้ยาต่อ',
         actionDescription: `บันทึกใบขอใช้ยาต่อ ${draft.cont_id} รอบที่ ${draft.round_no} (DUE ${draft.due_id})`,
-        targetSheet: `Continuation (แถวที่ ${draft._rowIndex})`,
+        targetSheet: `Continuation (${draft.cont_id})`,
         affectedCount: 1,
         execute: async () => {
-          await updateSheetRow('Continuation', draft._rowIndex!, serializeContinuation(updated));
+          await updateSheetRow('Continuation', draft.cont_id, serializeContinuation(updated));
           setSelectedId(null);
           setDraft(null);
         },

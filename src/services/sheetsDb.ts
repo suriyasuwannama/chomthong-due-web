@@ -23,13 +23,8 @@ import type {
   UserRecord,
   UserRole,
 } from '../types/due';
-import { fetchWorkspaceApi, getConfiguredSpreadsheetId } from './googleAuth';
-
-const SHEETS_BASE = 'https://sheets.googleapis.com/v4/spreadsheets';
-
-function enc(value: string): string {
-  return encodeURIComponent(value);
-}
+import { callGasApi } from './gasApi';
+import type { GasResponseBase } from './gasApi';
 
 function splitList(val: string | undefined): string[] {
   if (!val) return [];
@@ -53,7 +48,6 @@ function fromBool(val: boolean): string {
   return val ? 'TRUE' : 'FALSE';
 }
 
-// Column schemas (must match Google Sheet tab headers 1-to-1)
 export const SHEET_TABS = [
   'Users',
   'Patients',
@@ -65,10 +59,6 @@ export const SHEET_TABS = [
   'DeEscalate',
   'Continuation',
 ] as const;
-
-export function serializeUser(u: UserRecord): string[] {
-  return [u.user_id, u.email, u.name, u.role, u.line_id || '', fromBool(u.active)];
-}
 
 export function serializePatient(p: PatientRecord): string[] {
   return [p.hn, p.full_name, p.sex || '', p.birth_date || '', p.created_at || '', p.updated_at || ''];
@@ -209,7 +199,7 @@ function parseUsers(rows: string[][]): UserRecord[] {
       user_id: (r[0] || '').trim(),
       email: (r[1] || '').trim().toLowerCase(),
       name: (r[2] || '').trim(),
-      role: ((r[3] || 'doctor').trim() as UserRole),
+      role: (r[3] || 'doctor').trim() as UserRole,
       line_id: (r[4] || '').trim(),
       active: toBool(r[5], true),
     });
@@ -255,33 +245,33 @@ function parseDues(rows: string[][]): DueRecord[] {
       height_cm: (r[14] || '').trim(),
       scr_mg_dl: (r[15] || '').trim(),
       crcl_ml_min: (r[16] || '').trim(),
-      dialysis: ((r[17] || 'none').trim() as DialysisType),
+      dialysis: (r[17] || 'none').trim() as DialysisType,
       diagnosis: (r[18] || '').trim(),
       specimen_status: (r[19] || '').trim(),
       infection_site: splitList(r[20]),
-      indication_type: ((r[21] || '').trim() as IndicationType | ''),
+      indication_type: (r[21] || '').trim() as IndicationType | '',
       indications: splitList(r[22]),
       indication_other: (r[23] || '').trim(),
       dose_value: (r[24] || '').trim(),
-      dose_unit: ((r[25] || 'mg').trim() as DoseUnit),
+      dose_unit: (r[25] || 'mg').trim() as DoseUnit,
       interval: (r[26] || '').trim(),
       loading_dose: (r[27] || '').trim(),
-      route: ((r[28] || 'IV').trim() as DrugRoute),
+      route: (r[28] || 'IV').trim() as DrugRoute,
       daily_dose_mg: (r[29] || '').trim(),
       dose_category: (r[30] || '').trim(),
-      dose_status: ((r[31] || '').trim() as DoseStatus),
+      dose_status: (r[31] || '').trim() as DoseStatus,
       days_of_use: (r[32] || '').trim(),
       stop_date: (r[33] || '').trim(),
       outcome: (r[34] || '').trim(),
       outcome_detail: (r[35] || '').trim(),
-      eval_indication: ((r[36] || '').trim() as EvalResult),
-      eval_dose: ((r[37] || '').trim() as EvalResult),
-      eval_duration: ((r[38] || '').trim() as EvalResult),
+      eval_indication: (r[36] || '').trim() as EvalResult,
+      eval_dose: (r[37] || '').trim() as EvalResult,
+      eval_duration: (r[38] || '').trim() as EvalResult,
       evaluator_id: (r[39] || '').trim(),
       eval_date: (r[40] || '').trim(),
       pharmacist_note: (r[41] || '').trim(),
-      fill_status: ((r[42] || 'pending').trim() as FillStatus),
-      eval_status: ((r[43] || 'pending').trim() as EvalStatus),
+      fill_status: (r[42] || 'pending').trim() as FillStatus,
+      eval_status: (r[43] || 'pending').trim() as EvalStatus,
       created_by: (r[44] || '').trim(),
       created_at: (r[45] || '').trim(),
       filled_by: (r[46] || '').trim(),
@@ -349,14 +339,14 @@ function parseDoseRules(rows: string[][]): DoseRuleRecord[] {
       _rowIndex: i + 2,
       rule_id: (r[0] || '').trim(),
       drug: (r[1] || '').trim() as DrugName,
-      population: ((r[2] || 'adult').trim() as 'adult' | 'ped'),
+      population: (r[2] || 'adult').trim() as 'adult' | 'ped',
       crcl_min: Number(r[3] || 0),
       crcl_max: Number(r[4] || 999),
-      dialysis: ((r[5] || 'none').trim() as DialysisType),
+      dialysis: (r[5] || 'none').trim() as DialysisType,
       dose_category: (r[6] || 'standard').trim(),
       min_daily: Number(r[7] || 0),
       max_daily: Number(r[8] || 0),
-      unit: ((r[9] || 'mg/day').trim() as 'mg/day' | 'mg/kg/day'),
+      unit: (r[9] || 'mg/day').trim() as 'mg/day' | 'mg/kg/day',
       daily_cap_mg: Number(r[10] || 0),
       recommended_regimen: (r[11] || '').trim(),
       needs_review: toBool(r[12], false),
@@ -376,14 +366,14 @@ function parseDeEscalates(rows: string[][]): DeEscalateRecord[] {
       deesc_id: (r[0] || '').trim(),
       due_id: (r[1] || '').trim(),
       due_date: (r[2] || '').trim(),
-      action_type: ((r[3] || '').trim() as DeEscalateActionType),
+      action_type: (r[3] || '').trim() as DeEscalateActionType,
       deesc_drug: (r[4] || '').trim(),
       deesc_dose: (r[5] || '').trim(),
-      confirm_reason: ((r[6] || '').trim() as DeEscalateConfirmReason),
+      confirm_reason: (r[6] || '').trim() as DeEscalateConfirmReason,
       confirm_reason_other: (r[7] || '').trim(),
       new_drug: (r[8] || '').trim(),
       new_dose: (r[9] || '').trim(),
-      status: ((r[10] || 'pending').trim() as SubFormStatus),
+      status: (r[10] || 'pending').trim() as SubFormStatus,
       filled_by: (r[11] || '').trim(),
       filled_at: (r[12] || '').trim(),
       updated_by: (r[13] || '').trim(),
@@ -406,7 +396,7 @@ function parseContinuations(rows: string[][]): ContinuationRecord[] {
       lab_culture_summary: (r[5] || '').trim(),
       continue_reason: (r[6] || '').trim(),
       planned_duration_days: (r[7] || '').trim(),
-      status: ((r[8] || 'pending').trim() as SubFormStatus),
+      status: (r[8] || 'pending').trim() as SubFormStatus,
       filled_by: (r[9] || '').trim(),
       filled_at: (r[10] || '').trim(),
       updated_by: (r[11] || '').trim(),
@@ -417,99 +407,93 @@ function parseContinuations(rows: string[][]): ContinuationRecord[] {
 }
 
 /**
- * Loads all 9 tabs in ONE single Google Sheets values:batchGet API call
- * to maximize responsiveness and preserve API quotas.
+ * Loads role-scoped database snapshot from Apps Script backend in a single request.
  */
-export async function loadAllDatabaseTabs(
-  spreadsheetId = getConfiguredSpreadsheetId()
-): Promise<DatabaseSnapshot> {
-  const meta = await fetchWorkspaceApi<{
-    sheets?: Array<{ properties?: { title?: string } }>;
-  }>(`${SHEETS_BASE}/${enc(spreadsheetId)}?fields=sheets.properties.title`, {}, { interactive: false });
+export async function loadAllDatabaseTabs(): Promise<{
+  user: UserRecord;
+  snapshot: DatabaseSnapshot;
+}> {
+  const res = await callGasApi<
+    GasResponseBase & {
+      user: UserRecord;
+      tables: Record<(typeof SHEET_TABS)[number], string[][]>;
+    }
+  >({ action: 'bootstrap' });
 
-  const existingTitles = new Set(
-    (meta.sheets || []).map((s) => s.properties?.title).filter(Boolean) as string[]
-  );
-  const missing = SHEET_TABS.filter((t) => !existingTitles.has(t));
-  if (missing.length > 0) {
-    throw new Error(
-      `ไม่พบแท็บที่จำเป็นใน Google Sheet: ${missing.join(', ')} กรุณาตรวจสอบ Spreadsheet ID`
-    );
-  }
-
-  const rangeParams = SHEET_TABS.map((t) => `ranges=${enc(`'${t}'!A1:AZ2000`)}`).join('&');
-  const res = await fetchWorkspaceApi<{
-    valueRanges?: Array<{ range?: string; values?: string[][] }>;
-  }>(
-    `${SHEETS_BASE}/${enc(spreadsheetId)}/values:batchGet?${rangeParams}&valueRenderOption=FORMATTED_VALUE`,
-    {},
-    { interactive: false }
-  );
-
-  const byIdx = (idx: number) => res.valueRanges?.[idx]?.values || [];
+  const t = res.tables;
   return {
-    users: parseUsers(byIdx(0)),
-    patients: parsePatients(byIdx(1)),
-    dues: parseDues(byIdx(2)),
-    cultures: parseCultures(byIdx(3)),
-    organisms: parseOrganisms(byIdx(4)),
-    indicationOptions: parseIndicationOptions(byIdx(5)),
-    doseRules: parseDoseRules(byIdx(6)),
-    deEscalates: parseDeEscalates(byIdx(7)),
-    continuations: parseContinuations(byIdx(8)),
+    user: res.user,
+    snapshot: {
+      users: parseUsers(t.Users || []),
+      patients: parsePatients(t.Patients || []),
+      dues: parseDues(t.DUE || []),
+      cultures: parseCultures(t.Cultures || []),
+      organisms: parseOrganisms(t.Organisms || []),
+      indicationOptions: parseIndicationOptions(t.IndicationOptions || []),
+      doseRules: parseDoseRules(t.DoseRules || []),
+      deEscalates: parseDeEscalates(t.DeEscalate || []),
+      continuations: parseContinuations(t.Continuation || []),
+    },
   };
 }
 
 export async function appendSheetRows(
   tabName: (typeof SHEET_TABS)[number],
-  rows: string[][],
-  spreadsheetId = getConfiguredSpreadsheetId()
+  rows: string[][]
 ): Promise<void> {
-  const range = `'${tabName}'!A1`;
-  await fetchWorkspaceApi(
-    `${SHEETS_BASE}/${enc(spreadsheetId)}/values/${enc(range)}:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS`,
-    {
-      method: 'POST',
-      body: JSON.stringify({ values: rows }),
-    },
-    { interactive: true }
-  );
+  await callGasApi({
+    action: 'appendRows',
+    tabName,
+    rows,
+  });
 }
 
 export async function updateSheetRow(
   tabName: (typeof SHEET_TABS)[number],
-  rowIndex: number,
-  rowValues: string[],
-  spreadsheetId = getConfiguredSpreadsheetId()
+  keyValue: string,
+  rowValues: string[]
 ): Promise<void> {
-  const range = `'${tabName}'!A${rowIndex}`;
-  await fetchWorkspaceApi(
-    `${SHEETS_BASE}/${enc(spreadsheetId)}/values/${enc(range)}?valueInputOption=RAW`,
-    {
-      method: 'PUT',
-      body: JSON.stringify({ values: [rowValues] }),
-    },
-    { interactive: true }
-  );
+  await callGasApi({
+    action: 'updateRow',
+    tabName,
+    keyValue,
+    rowValues,
+  });
 }
 
 export async function batchUpdateRanges(
-  updates: Array<{ tabName: (typeof SHEET_TABS)[number]; rowIndex: number; rowValues: string[] }>,
-  spreadsheetId = getConfiguredSpreadsheetId()
+  updates: Array<{
+    tabName: (typeof SHEET_TABS)[number];
+    keyValue: string;
+    rowValues: string[];
+  }>
 ): Promise<void> {
   if (updates.length === 0) return;
-  await fetchWorkspaceApi(
-    `${SHEETS_BASE}/${enc(spreadsheetId)}/values:batchUpdate`,
-    {
-      method: 'POST',
-      body: JSON.stringify({
-        valueInputOption: 'RAW',
-        data: updates.map((u) => ({
-          range: `'${u.tabName}'!A${u.rowIndex}`,
-          values: [u.rowValues],
-        })),
-      }),
-    },
-    { interactive: true }
-  );
+  await callGasApi({
+    action: 'batchUpdate',
+    updates,
+  });
+}
+
+export async function createUserAccount(user: UserRecord, password: string): Promise<void> {
+  await callGasApi({
+    action: 'createUser',
+    user,
+    password,
+  });
+}
+
+export async function updateUserAccount(payload: {
+  user_id: string;
+  email?: string;
+  name?: string;
+  role?: UserRole;
+  line_id?: string;
+  active?: boolean;
+  newPassword?: string;
+}): Promise<void> {
+  await callGasApi({
+    action: 'updateUser',
+    ...payload,
+  });
 }

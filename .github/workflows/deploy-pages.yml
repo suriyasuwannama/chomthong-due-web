@@ -29,8 +29,7 @@ jobs:
         run: npm ci
       - name: Build
         env:
-          VITE_GOOGLE_CLIENT_ID: ${{ vars.VITE_GOOGLE_CLIENT_ID }}
-          VITE_SPREADSHEET_ID: ${{ vars.VITE_SPREADSHEET_ID || '1npsfhQj-XztkkWlg32NCo0ztpJWUYS8t86vC9omD-L8' }}
+          VITE_GAS_API_URL: ${{ vars.VITE_GAS_API_URL }}
         run: npm run build
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v3
