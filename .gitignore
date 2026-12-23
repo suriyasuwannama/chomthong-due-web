@@ -19,3 +19,7 @@ dist-ssr
 !.vscode/extensions.json
 .idea
 .DS_Store
+
+# Google Apps Script clasp auth tokens (never commit)
+.clasprc.json
+**/.clasprc.json
