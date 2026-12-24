@@ -1,4 +1,4 @@
-import { AlertCircle, Bell, CheckCircle2, Clock, FilePlus2, Search, Trash2, X } from 'lucide-react';
+import { AlertCircle, Bell, CheckCircle2, Clock, FilePlus2, Loader2, Search, Trash2, X } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { DRUG_LIST, INTERVAL_OPTIONS, WARD_LIST } from '../types/due';
 import type {
@@ -87,7 +87,10 @@ export function DueListView({
   const [bed, setBed] = useState('');
   const [carriedAllergy, setCarriedAllergy] = useState('');
   const [carriedComorb, setCarriedComorb] = useState('');
-  const [lookupStatus, setLookupStatus] = useState<'idle' | 'searching' | 'found' | 'not_found'>('idle');
+  const [lookupStatus, setLookupStatus] = useState<
+    'idle' | 'searching' | 'found' | 'not_found' | 'error'
+  >('idle');
+  const [lastLookedUpHn, setLastLookedUpHn] = useState('');
   const [matchedPatient, setMatchedPatient] = useState<PatientRecord | null>(null);
   const [formError, setFormError] = useState('');
 
@@ -176,6 +179,7 @@ export function DueListView({
     if (!vnAn && priorDue?.vn_an) setVnAn(priorDue.vn_an);
     setCarriedAllergy(priorDue?.allergy || '');
     setCarriedComorb(priorDue?.comorbidity || '');
+    setLastLookedUpHn(found.hn);
     setLookupStatus('found');
   };
 
@@ -185,6 +189,7 @@ export function DueListView({
     if (!key) {
       setMatchedPatient(null);
       setLookupStatus('idle');
+      setLastLookedUpHn('');
       return;
     }
     const localFound = patientMap.get(key);
@@ -209,6 +214,7 @@ export function DueListView({
     setLookupStatus('searching');
     try {
       const freshFound = await lookupPatientByHn(key);
+      setLastLookedUpHn(key);
       if (freshFound) {
         applyPatientAutofill(freshFound, db.dues);
       } else {
@@ -218,7 +224,7 @@ export function DueListView({
         setLookupStatus('not_found');
       }
     } catch {
-      setLookupStatus('idle');
+      setLookupStatus('error');
     }
   };
 
@@ -270,6 +276,7 @@ export function DueListView({
     setCarriedComorb('');
     setMatchedPatient(null);
     setLookupStatus('idle');
+    setLastLookedUpHn('');
     setFormError('');
   };
 
@@ -1039,9 +1046,16 @@ export function DueListView({
                         placeholder="เช่น 0012345"
                         value={hn}
                         onChange={(e) => handleHnChange(e.target.value)}
-                        onBlur={() => {
-                          if (hn.trim().length >= 4 && lookupStatus === 'idle') {
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' && hn.trim()) {
+                            e.preventDefault();
                             void lookupPatientFromSheet(hn);
+                          }
+                        }}
+                        onBlur={() => {
+                          const key = hn.trim();
+                          if (key && key !== lastLookedUpHn && lookupStatus !== 'searching') {
+                            void lookupPatientFromSheet(key);
                           }
                         }}
                         required
@@ -1053,25 +1067,41 @@ export function DueListView({
                         onClick={() => void lookupPatientFromSheet(hn)}
                         disabled={!hn.trim() || lookupStatus === 'searching'}
                       >
-                        <Search size={14} />
-                        {lookupStatus === 'searching' ? 'กำลังค้น...' : 'ค้นหา'}
+                        {lookupStatus === 'searching' ? (
+                          <Loader2 size={14} className="spin-icon" />
+                        ) : (
+                          <Search size={14} />
+                        )}
+                        {lookupStatus === 'searching' ? 'กำลังค้นหา...' : 'ค้นหา'}
                       </button>
                     </div>
+                    {lookupStatus === 'searching' && (
+                      <div className="hn-status-pill searching" role="status" aria-live="polite">
+                        <Loader2 size={14} className="spin-icon" />
+                        <span>กำลังค้นหารายชื่อผู้ป่วยในตาราง Patients...</span>
+                      </div>
+                    )}
                     {lookupStatus === 'found' && (
-                      <span
-                        className="field-hint"
-                        style={{ color: 'var(--success-text)', display: 'inline-flex', alignItems: 'center', gap: 4 }}
-                      >
-                        <CheckCircle2 size={13} />
-                        {matchedPatient?.birth_date
-                          ? `พบข้อมูลแล้ว — คำนวณอายุจากวันเกิด (${formatThaiDate(matchedPatient.birth_date)}) ให้อัตโนมัติ`
-                          : 'พบข้อมูลในตาราง Patients แล้ว — เติมชื่อ เพศ อายุ ให้อัตโนมัติ'}
-                      </span>
+                      <div className="hn-status-pill found" role="status" aria-live="polite">
+                        <CheckCircle2 size={14} style={{ flexShrink: 0 }} />
+                        <span>
+                          {matchedPatient?.birth_date
+                            ? `พบผู้ป่วย (คำนวณอายุจากวันเกิด ${formatThaiDate(matchedPatient.birth_date)} ให้อัตโนมัติ)`
+                            : 'พบผู้ป่วย (เติมชื่อ เพศ อายุ ให้อัตโนมัติแล้ว)'}
+                        </span>
+                      </div>
                     )}
                     {lookupStatus === 'not_found' && (
-                      <span className="field-hint" style={{ color: 'var(--text-secondary)' }}>
-                        ยังไม่พบ HN นี้ในตาราง Patients — กรอกชื่อ เพศ และอายุได้เลย เพื่อบันทึกเป็นผู้ป่วยใหม่
-                      </span>
+                      <div className="hn-status-pill not-found" role="status" aria-live="polite">
+                        <AlertCircle size={14} style={{ flexShrink: 0 }} />
+                        <span>ไม่พบผู้ป่วย กรุณากรอกข้อมูลเอง</span>
+                      </div>
+                    )}
+                    {lookupStatus === 'error' && (
+                      <div className="hn-status-pill error" role="alert">
+                        <AlertCircle size={14} style={{ flexShrink: 0 }} />
+                        <span>ค้นหาไม่สำเร็จ กรุณากดค้นหาใหม่หรือกรอกข้อมูลเอง</span>
+                      </div>
                     )}
                   </div>
 
