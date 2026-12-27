@@ -235,7 +235,8 @@ export function QuickCreateDueForm({
       }
     }
 
-    const dueDate = addDays(orderDate, 3);
+    const effectiveStart = startDate || orderDate;
+    const dueDate = addDays(effectiveStart, 3);
     const now = nowBkkIso();
     const existingPatient = matchedPatient || patientMap.get(cleanHn) || null;
 

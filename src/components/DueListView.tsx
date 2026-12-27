@@ -315,7 +315,8 @@ export function DueListView({
       }
     }
 
-    const dueDate = addDays(orderDate, 3);
+    const effectiveStart = startDate || orderDate;
+    const dueDate = addDays(effectiveStart, 3);
     const now = nowBkkIso();
     const existingPatient = matchedPatient || patientMap.get(cleanHn) || null;
 
@@ -1016,7 +1017,7 @@ export function DueListView({
                       required
                     />
                     <span className="field-hint">
-                      กำหนดส่งใบ DUE อัตโนมัติ (+3 วัน): {formatThaiDate(addDays(orderDate, 3))}
+                      วันที่แพทย์สั่งยาในออเดอร์ (ปรับวันเริ่มยาด้านขวาหากเริ่มฉีดคนละวัน)
                     </span>
                   </div>
 
@@ -1030,7 +1031,7 @@ export function DueListView({
                       onChange={(e) => setStartDate(e.target.value)}
                     />
                     <span className="field-hint">
-                      ค่าเริ่มต้นตรงกับวันสั่งยา (ใช้นับวันที่ 6 ของใบ De-escalate)
+                      กำหนดส่งใบ DUE (+3 วัน): <strong>{formatThaiDate(addDays(startDate || orderDate, 3))}</strong> • De-escalate (+6 วัน) • ขอใช้ยาต่อ (วันที่ 8, 14, 21...)
                     </span>
                   </div>
 

@@ -66,6 +66,7 @@ import {
   formatThaiDate,
   generateDueId,
   generateNextId,
+  getContinuationDayNumber,
   hasInitialDose,
   isDoseModifiedFromInitial,
   isFilledLate,
@@ -938,9 +939,13 @@ export function DueDetailForm({
     });
   };
 
-  const buildStartDateDeEscUpdates = (newStartDate: string, now: string) => {
+  const buildStartDateCascadeUpdates = (newStartDate: string, now: string) => {
     const newDeEscDue = addDays(newStartDate, 6);
-    return db.deEscalates
+    const deEscUpdates: Array<{
+      tabName: 'DeEscalate' | 'Continuation';
+      keyValue: string;
+      rowValues: string[];
+    }> = db.deEscalates
       .filter(
         (d) =>
           d.due_id === due.due_id &&
@@ -957,38 +962,77 @@ export function DueDetailForm({
           updated_at: now,
         }),
       }));
+
+    const contUpdates: Array<{
+      tabName: 'DeEscalate' | 'Continuation';
+      keyValue: string;
+      rowValues: string[];
+    }> = db.continuations
+      .filter((ct) => ct.due_id === due.due_id && (ct.status === 'pending' || ct.status === 'draft'))
+      .reduce<Array<{ tabName: 'DeEscalate' | 'Continuation'; keyValue: string; rowValues: string[] }>>(
+        (acc, ct) => {
+          const newContDue = addDays(newStartDate, getContinuationDayNumber(ct.round_no));
+          if (ct.due_date !== newContDue) {
+            acc.push({
+              tabName: 'Continuation' as const,
+              keyValue: ct.cont_id,
+              rowValues: serializeContinuation({
+                ...ct,
+                due_date: newContDue,
+                updated_by: currentUser.user_id,
+                updated_at: now,
+              }),
+            });
+          }
+          return acc;
+        },
+        []
+      );
+
+    return { deEscUpdates, contUpdates };
   };
 
   const handleSaveStartDate = () => {
     const newStart = (form.start_date || '').trim();
     if (!newStart) return;
     const now = nowBkkIso();
+    const newDueDate = addDays(newStart, 3);
     const updatedDue: DueRecord = {
       ...due,
       start_date: newStart,
+      due_date: newDueDate,
       days_of_use: computeDaysOfUse(newStart, form.stop_date || due.stop_date),
       updated_by: currentUser.user_id,
       updated_at: now,
     };
-    const deEscUpdates = buildStartDateDeEscUpdates(newStart, now);
+    const { deEscUpdates, contUpdates } = buildStartDateCascadeUpdates(newStart, now);
     const updates: Array<{
-      tabName: 'DUE' | 'DeEscalate';
+      tabName: 'DUE' | 'DeEscalate' | 'Continuation';
       keyValue: string;
       rowValues: string[];
     }> = [
       { tabName: 'DUE', keyValue: due.due_id, rowValues: serializeDue(updatedDue) },
       ...deEscUpdates,
+      ...contUpdates,
     ];
+
+    const targetTabs = ['DUE'];
+    if (deEscUpdates.length > 0) targetTabs.push('DeEscalate');
+    if (contUpdates.length > 0) targetTabs.push('Continuation');
 
     onRequestMutation({
       title: 'ยืนยันแก้ไขวันเริ่มใช้ยา (start_date)',
       actionDescription: `เปลี่ยนวันเริ่มใช้ยาของใบ DUE ${due.due_id} (${due.drug}) เป็นวันที่ ${formatThaiDate(newStart)}`,
-      targetSheet: deEscUpdates.length > 0 ? 'DUE, DeEscalate' : `DUE (${due.due_id})`,
+      targetSheet: targetTabs.length > 1 ? targetTabs.join(', ') : `DUE (${due.due_id})`,
       affectedCount: updates.length,
       detailLines: [
+        `อัปเดตวันครบกำหนดใบ DUE (+3 วัน) เป็น ${formatThaiDate(newDueDate)}`,
         ...(updatedDue.days_of_use ? [`คำนวณระยะเวลาใช้ยาใหม่: ${updatedDue.days_of_use} วัน`] : []),
         ...(deEscUpdates.length > 0
           ? [`อัปเดตวันครบกำหนดใบ De-escalate (+6 วัน) เป็น ${formatThaiDate(addDays(newStart, 6))}`]
+          : []),
+        ...(contUpdates.length > 0
+          ? [`อัปเดตวันครบกำหนดใบขอใช้ยาต่อเนื่อง ${contUpdates.length} รอบ ตามวันเริ่มยาใหม่`]
           : []),
       ],
       execute: async () => {
@@ -1015,7 +1059,8 @@ export function DueDetailForm({
     }
 
     const now = nowBkkIso();
-    const dueDate = addDays(addVisitOrderDate, 3);
+    const effectiveStart = addVisitStartDate || addVisitOrderDate;
+    const dueDate = addDays(effectiveStart, 3);
     const newDues: DueRecord[] = [];
 
     for (const drugName of addVisitDrugs) {
@@ -1131,8 +1176,12 @@ export function DueDetailForm({
       form.eval_indication || form.eval_dose || form.eval_duration
     );
 
+    const startWasModified =
+      Boolean(form.start_date) && form.start_date !== (due.start_date || due.order_date);
+
     const updatedDue: DueRecord = {
       ...form,
+      due_date: startWasModified ? addDays(form.start_date, 3) : form.due_date,
       daily_dose_mg: doseEval.dailyDoseMg !== null ? String(doseEval.dailyDoseMg) : form.daily_dose_mg,
       dose_category: doseEval.doseCategory,
       dose_status: doseEval.doseStatus,
@@ -1170,15 +1219,9 @@ export function DueDetailForm({
         }),
       });
     }
-    // Also sync start_date -> DeEscalate due_date if start_date was modified and DeEscalate wasn't canceled
-    if (form.start_date && form.start_date !== (due.start_date || due.order_date)) {
-      for (const u of buildStartDateDeEscUpdates(form.start_date, now)) {
-        if (!canceledDeEscIds.has(u.keyValue)) {
-          cascadeUpdates.push(u);
-        }
-      }
-    }
+    const canceledContIds = new Set<string>();
     for (const ct of subFormsToCancel.continuationsToCancel) {
+      canceledContIds.add(ct.cont_id);
       cascadeUpdates.push({
         tabName: 'Continuation',
         keyValue: ct.cont_id,
@@ -1189,6 +1232,20 @@ export function DueDetailForm({
           updated_at: now,
         }),
       });
+    }
+    // Also sync start_date -> DeEscalate & Continuation due_date if start_date was modified and sub-forms weren't canceled
+    if (startWasModified) {
+      const { deEscUpdates, contUpdates } = buildStartDateCascadeUpdates(form.start_date, now);
+      for (const u of deEscUpdates) {
+        if (!canceledDeEscIds.has(u.keyValue)) {
+          cascadeUpdates.push(u);
+        }
+      }
+      for (const u of contUpdates) {
+        if (!canceledContIds.has(u.keyValue)) {
+          cascadeUpdates.push(u);
+        }
+      }
     }
 
     const cancelCount =
@@ -1202,8 +1259,10 @@ export function DueDetailForm({
         cascadeUpdates.length > 1 ? 'DUE, DeEscalate / Continuation' : `DUE (${due.due_id})`,
       affectedCount: cascadeUpdates.length,
       detailLines: [
-        ...(form.start_date !== (due.start_date || due.order_date)
-          ? [`อัปเดตวันเริ่มใช้ยา: ${formatThaiDate(form.start_date)}`]
+        ...(startWasModified
+          ? [
+              `อัปเดตวันเริ่มใช้ยา: ${formatThaiDate(form.start_date)} (ครบกำหนด DUE ใหม่: ${formatThaiDate(addDays(form.start_date, 3))})`,
+            ]
           : []),
         ...(form.stop_date
           ? [`วันหยุดยา: ${formatThaiDate(form.stop_date)} (ใช้ยา ${liveDaysOfUse || '-'} วัน)`]
@@ -1369,7 +1428,10 @@ export function DueDetailForm({
         <div className="section-head">
           <h2>ข้อมูลใบสั่งใช้ยา: {due.drug}</h2>
           <span style={{ fontSize: '0.84rem', color: 'var(--text-secondary)' }}>
-            ครบกำหนดกรอกภายใน {formatThaiDate(due.due_date)}
+            ครบกำหนดกรอกภายใน{' '}
+            {formatThaiDate(
+              startDateDirty && form.start_date ? addDays(form.start_date, 3) : due.due_date
+            )}
           </span>
         </div>
         <div className="section-body">
