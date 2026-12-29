@@ -38,6 +38,7 @@ import {
 } from './services/gasApi';
 import { initializeLiff, isLiffLaunchUrl, triggerLiffLogin } from './services/liff';
 import { loadAllDatabaseTabs, parseDatabaseTables } from './services/sheetsDb';
+import { isAdminRole, isPharmacistLike } from './types/due';
 import type { DatabaseSnapshot, PendingMutation, UserRecord } from './types/due';
 import { isOverdue, needsPharmacistDoseAck } from './utils/clinical';
 
@@ -220,7 +221,7 @@ export default function App() {
             setRoute({
               tab: 'quick',
               dueId: null,
-              quickSection: res.user.role === 'pharmacist' ? 'create-due' : 'due',
+              quickSection: isPharmacistLike(res.user.role) ? 'create-due' : 'due',
             });
           }
           if (res.tables) {
@@ -328,7 +329,7 @@ export default function App() {
     }
     const isDocLike = currentUser.role === 'doctor' || currentUser.role === 'approver';
     const isApprover = currentUser.role === 'approver';
-    const isPharmacist = currentUser.role === 'pharmacist';
+    const isPharmacist = isPharmacistLike(currentUser.role);
     const dueMap = new Map(db.dues.map((d) => [d.due_id, d]));
 
     let due = 0;
@@ -442,7 +443,7 @@ export default function App() {
           onAuthenticated={async (payload) => {
             setLiffMode('ready');
             const targetSec: QuickSection =
-              payload?.user.role === 'pharmacist' ? 'create-due' : 'due';
+              isPharmacistLike(payload?.user.role) ? 'create-due' : 'due';
             setRoute((prev) =>
               prev.tab === 'liff-register'
                 ? { tab: 'quick', dueId: null, quickSection: targetSec }
@@ -560,13 +561,18 @@ export default function App() {
   };
 
   const roleThai =
-    currentUser.role === 'pharmacist'
-      ? 'เภสัชกร (แอดมิน)'
+    currentUser.role === 'admin'
+      ? 'แอดมิน (Admin)'
+      : currentUser.role === 'pharmacist'
+      ? 'เภสัชกร'
       : currentUser.role === 'approver'
       ? 'แพทย์ผู้อนุมัติ'
       : currentUser.role === 'nurse'
       ? 'พยาบาล'
       : 'แพทย์';
+
+  const canUsePharmacistTools = isPharmacistLike(currentUser.role);
+  const canOpenGoogleSheet = isAdminRole(currentUser.role);
 
   return (
     <div className="app-shell">
@@ -665,7 +671,7 @@ export default function App() {
             </span>
           </button>
 
-          {currentUser.role === 'pharmacist' && (
+          {canUsePharmacistTools && (
             <>
               <button
                 id="nav-dose-rules"
@@ -745,7 +751,7 @@ export default function App() {
               <ShieldCheck size={15} />
               โหมดตอบด่วน
             </button>
-            {currentUser.role === 'pharmacist' && (
+            {canOpenGoogleSheet && (
               <a
                 href={`https://docs.google.com/spreadsheets/d/${DEFAULT_SPREADSHEET_ID}/edit`}
                 target="_blank"
@@ -784,7 +790,7 @@ export default function App() {
             </div>
           )}
 
-          {currentUser.role === 'pharmacist' &&
+          {canUsePharmacistTools &&
             badgeCounts.pendingLineUsers > 0 &&
             route.tab !== 'users' && (
               <div
@@ -814,7 +820,7 @@ export default function App() {
               </div>
             )}
 
-          {currentUser.role === 'pharmacist' &&
+          {canUsePharmacistTools &&
             badgeCounts.doseAck > 0 &&
             route.tab !== 'due' && (
               <div
@@ -904,7 +910,7 @@ export default function App() {
               </div>
             )}
 
-          {currentUser.role === 'pharmacist' &&
+          {canUsePharmacistTools &&
             badgeCounts.repliedConsultsForPharm > 0 &&
             route.tab !== 'consults' && (
               <div
@@ -982,7 +988,7 @@ export default function App() {
 
           {route.tab === 'dashboard' && <DashboardView db={db} currentUser={currentUser} />}
 
-          {route.tab === 'dose-rules' && currentUser.role === 'pharmacist' && (
+          {route.tab === 'dose-rules' && canUsePharmacistTools && (
             <DoseRulesView
               db={db}
               currentUser={currentUser}
@@ -990,8 +996,12 @@ export default function App() {
             />
           )}
 
-          {route.tab === 'users' && currentUser.role === 'pharmacist' && (
-            <UsersView db={db} onRequestMutation={setPendingMutation} />
+          {route.tab === 'users' && canUsePharmacistTools && (
+            <UsersView
+              db={db}
+              currentUser={currentUser}
+              onRequestMutation={setPendingMutation}
+            />
           )}
         </main>
       </div>

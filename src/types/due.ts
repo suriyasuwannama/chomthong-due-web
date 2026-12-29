@@ -1,4 +1,12 @@
-export type UserRole = 'doctor' | 'approver' | 'nurse' | 'pharmacist';
+export type UserRole = 'doctor' | 'approver' | 'nurse' | 'pharmacist' | 'admin';
+
+export function isPharmacistLike(role: UserRole | string | undefined | null): boolean {
+  return role === 'pharmacist' || role === 'admin';
+}
+
+export function isAdminRole(role: UserRole | string | undefined | null): boolean {
+  return role === 'admin';
+}
 
 export type FillStatus = 'pending' | 'draft' | 'filled' | 'deleted';
 export type SubFormStatus = 'pending' | 'draft' | 'filled' | 'not_needed' | 'deleted';

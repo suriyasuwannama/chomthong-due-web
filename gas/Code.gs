@@ -60,12 +60,19 @@ function jsonOut_(obj) {
   );
 }
 
+function isPharmacistLike_(role) {
+  return role === 'pharmacist' || role === 'admin';
+}
+
+function isAdmin_(role) {
+  return role === 'admin';
+}
+
 function doGet() {
   return jsonOut_({
     ok: true,
     service: 'Chomthong Hospital DUE Backend API',
-    version: '2.5',
-    spreadsheetId: SPREADSHEET_ID,
+    version: '2.6',
   });
 }
 
@@ -583,10 +590,10 @@ function handleBootstrap_(session, preloadedUsers) {
   allUsers.forEach(function (u) {
     usersRows.push([
       u.user_id,
-      session.role === 'pharmacist' || u.user_id === session.user_id ? u.email : '',
+      isPharmacistLike_(session.role) || u.user_id === session.user_id ? u.email : '',
       u.name,
       u.role,
-      session.role === 'pharmacist' ? u.line_id : '',
+      isPharmacistLike_(session.role) ? u.line_id : '',
       u.active ? 'TRUE' : 'FALSE',
     ]);
   });
@@ -746,7 +753,7 @@ function handleBootstrap_(session, preloadedUsers) {
 /* ==================== Write Operations (with ScriptLock & RBAC) ==================== */
 
 function assertCanAppend_(session, tabName) {
-  if (session.role === 'pharmacist') return;
+  if (isPharmacistLike_(session.role)) return;
   // แพทย์ ผู้อนุมัติ และพยาบาลสามารถให้ระบบสร้างใบ De-escalate อัตโนมัติตอนส่งใบ DUE Empirical ได้
   if (
     tabName === TABS.DEESCALATE &&
@@ -774,7 +781,7 @@ function isOwnerOfDue_(dueId, userId) {
 }
 
 function assertCanUpdateRow_(session, tabName, existingRow) {
-  if (session.role === 'pharmacist') return;
+  if (isPharmacistLike_(session.role)) return;
   if (session.role === 'nurse') {
     if (
       tabName === TABS.DUE ||
@@ -917,7 +924,7 @@ function handleUpdateRow_(session, body) {
 
     // ป้องกันแพทย์/พยาบาลแก้ไขฟิลด์ของเภสัชกร (stop_date, outcome, eval_*) ใน DUE
     var finalValues = rowValues.slice();
-    if (tabName === TABS.DUE && session.role !== 'pharmacist') {
+    if (tabName === TABS.DUE && !isPharmacistLike_(session.role)) {
       // คอลัมน์ 33..41 (stop_date .. pharmacist_note) และ 43 (eval_status) ให้คงค่าเดิมจากฝั่งเซิร์ฟเวอร์ ยกเว้นค่าเริ่มต้น eval_indication/eval_dose ที่ยังไม่เคยถูกประเมิน
       if (String(found.rowData[43] || '').trim() === 'evaluated') {
         for (var c = 33; c <= 41; c++) {
@@ -936,7 +943,7 @@ function handleUpdateRow_(session, body) {
       }
       // ห้ามแพทย์/พยาบาล soft delete
       if (finalValues[42] === 'deleted') {
-        throw new Error('เฉพาะเภสัชกรเท่านั้นที่สามารถลบใบ DUE ได้');
+        throw new Error('เฉพาะเภสัชกรหรือแอดมินเท่านั้นที่สามารถลบใบ DUE ได้');
       }
     }
 
@@ -944,7 +951,7 @@ function handleUpdateRow_(session, body) {
     if (tabName === TABS.CONTINUATION) {
       var newStatus = String(finalValues[8] || '').trim();
       var newAppr = String(finalValues[15] || '').trim();
-      if (session.role !== 'approver' && session.role !== 'pharmacist') {
+      if (session.role !== 'approver' && !isPharmacistLike_(session.role)) {
         if (
           newStatus === 'approved' ||
           newStatus === 'rejected' ||
@@ -970,7 +977,7 @@ function handleUpdateRow_(session, body) {
     }
 
     // หากแพทย์/พยาบาลตอบกลับ Consult ให้คงข้อความเดิมของเภสัชกรไว้และอัปเดตเฉพาะช่องคำตอบ
-    if (tabName === TABS.CONSULTS && session.role !== 'pharmacist') {
+    if (tabName === TABS.CONSULTS && !isPharmacistLike_(session.role)) {
       var preservedConsult = found.rowData.slice();
       while (preservedConsult.length < finalValues.length) preservedConsult.push('');
       preservedConsult[6] = 'replied';          // status
@@ -1025,11 +1032,11 @@ function handleBatchUpdate_(session, body) {
   }
 }
 
-/* ==================== Pharmacist User Management (with SHA-256) ==================== */
+/* ==================== Pharmacist / Admin User Management (with SHA-256) ==================== */
 
 function handleCreateUser_(session, body) {
-  if (session.role !== 'pharmacist') {
-    throw new Error('เฉพาะเภสัชกรเท่านั้นที่สามารถเพิ่มผู้ใช้งานได้');
+  if (!isPharmacistLike_(session.role)) {
+    throw new Error('เฉพาะเภสัชกรหรือแอดมินเท่านั้นที่สามารถเพิ่มผู้ใช้งานได้');
   }
   const u = body.user || {};
   const userId = String(u.user_id || '').trim();
@@ -1040,6 +1047,9 @@ function handleCreateUser_(session, body) {
   const lineId = String(u.line_id || '').trim();
   const active = u.active !== false;
 
+  if (role === 'admin' && !isAdmin_(session.role)) {
+    throw new Error('เฉพาะแอดมิน (Admin) เท่านั้นที่สามารถสร้างบัญชีสิทธิ์แอดมินได้');
+  }
   if (!userId || !email || !password || !name) {
     throw new Error('กรุณากรอก รหัสผู้ใช้, อีเมล, รหัสผ่าน และชื่อ-นามสกุล ให้ครบถ้วน');
   }
@@ -1070,8 +1080,8 @@ function handleCreateUser_(session, body) {
 }
 
 function handleUpdateUser_(session, body) {
-  if (session.role !== 'pharmacist') {
-    throw new Error('เฉพาะเภสัชกรเท่านั้นที่สามารถแก้ไขผู้ใช้งานได้');
+  if (!isPharmacistLike_(session.role)) {
+    throw new Error('เฉพาะเภสัชกรหรือแอดมินเท่านั้นที่สามารถแก้ไขผู้ใช้งานได้');
   }
   const userId = String(body.user_id || '').trim();
   if (!userId) throw new Error('ไม่ระบุ user_id');
@@ -1089,6 +1099,10 @@ function handleUpdateUser_(session, body) {
     const newRole = body.role !== undefined ? String(body.role).trim() : found.role;
     const newLineId = body.line_id !== undefined ? String(body.line_id).trim() : found.line_id;
     const newActive = body.active !== undefined ? Boolean(body.active) : found.active;
+
+    if ((found.role === 'admin' || newRole === 'admin') && !isAdmin_(session.role)) {
+      throw new Error('เฉพาะแอดมิน (Admin) เท่านั้นที่สามารถแก้ไขหรือกำหนดสิทธิ์แอดมินได้');
+    }
 
     const sheet = getSpreadsheet_().getSheetByName(TABS.USERS);
     writeRowPreservingText_(sheet, found.rowIndex, [
@@ -1220,7 +1234,7 @@ function verifyLineIdToken_(idToken) {
 function generateNextUserId_(role, existingUsers) {
   var prefix = 'DOC';
   if (role === 'nurse') prefix = 'NUR';
-  else if (role === 'pharmacist') prefix = 'PHARM';
+  else if (isPharmacistLike_(role)) prefix = 'PHARM';
 
   var maxNum = 0;
   var pattern = new RegExp('^' + prefix + '-(\\d+)$', 'i');
@@ -1612,7 +1626,7 @@ function loadNotificationDataset_() {
 function computePendingSummaryForUser_(user, dataset) {
   const isDocLike = user.role === 'doctor' || user.role === 'approver';
   const isApprover = user.role === 'approver';
-  const isPharmacist = user.role === 'pharmacist';
+  const isPharmacist = isPharmacistLike_(user.role);
   const today = dataset.today;
 
   var dueCount = 0;
@@ -1740,7 +1754,7 @@ function buildDailyPendingFlex_(user, summary, todayStr) {
   const liffBase = getLiffBaseUrl_();
   const thaiDate = formatThaiDateGas_(todayStr);
   const isApprover = user.role === 'approver';
-  const isPharmacist = user.role === 'pharmacist';
+  const isPharmacist = isPharmacistLike_(user.role);
 
   var altParts = [];
   if (summary.dueCount > 0) {
@@ -2029,7 +2043,7 @@ function handleLineWebhook_(body) {
       if (isCheckCmd) {
         if (!dataset) dataset = loadNotificationDataset_();
         var sum = computePendingSummaryForUser_(matchedUser, dataset);
-        if (sum.total === 0 && matchedUser.role !== 'pharmacist') {
+        if (sum.total === 0 && !isPharmacistLike_(matchedUser.role)) {
           lineApiPost_('reply', {
             replyToken: ev.replyToken,
             messages: [
@@ -2060,7 +2074,7 @@ function handleLineWebhook_(body) {
                 ' (' +
                 matchedUser.user_id +
                 ')\nพิมพ์ "เช็คงาน"' +
-                (matchedUser.role === 'pharmacist' ? ' หรือ "สร้าง DUE"' : '') +
+                (isPharmacistLike_(matchedUser.role) ? ' หรือ "สร้าง DUE"' : '') +
                 ' เพื่อเปิดมินิแอปได้ตลอดเวลาครับ (ฟรี ไม่เสียโควตา)',
             },
           ],
@@ -2070,10 +2084,10 @@ function handleLineWebhook_(body) {
   }
 }
 
-/** ให้เภสัชกรกดทดสอบส่ง LINE Push จากหน้าจัดการผู้ใช้ (ส่งเฉพาะผู้ใช้ที่ระบุ 1 คน) */
+/** ให้เภสัชกร/แอดมินกดทดสอบส่ง LINE Push จากหน้าจัดการผู้ใช้ (ส่งเฉพาะผู้ใช้ที่ระบุ 1 คน) */
 function handleSendTestLine_(session, body) {
-  if (session.role !== 'pharmacist') {
-    throw new Error('เฉพาะเภสัชกรเท่านั้นที่สามารถทดสอบส่ง LINE ได้');
+  if (!isPharmacistLike_(session.role)) {
+    throw new Error('เฉพาะเภสัชกรหรือแอดมินเท่านั้นที่สามารถทดสอบส่ง LINE ได้');
   }
   const targetUserId = String(body.user_id || '').trim();
   const users = readUsersInternal_();

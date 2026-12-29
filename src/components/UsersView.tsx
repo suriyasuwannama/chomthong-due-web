@@ -1,7 +1,8 @@
-import { AlertCircle, CheckCircle2, KeyRound, Send, UserPlus, X } from 'lucide-react';
+import { AlertCircle, CheckCircle2, KeyRound, Send, ShieldCheck, UserPlus, X } from 'lucide-react';
 import { useState } from 'react';
 import { sendTestLineToUser } from '../services/gasApi';
 import { createUserAccount, updateUserAccount } from '../services/sheetsDb';
+import { isAdminRole } from '../types/due';
 import type {
   DatabaseSnapshot,
   PendingMutation,
@@ -11,6 +12,7 @@ import type {
 
 interface UsersViewProps {
   db: DatabaseSnapshot;
+  currentUser: UserRecord;
   onRequestMutation: (mutation: PendingMutation) => void;
 }
 
@@ -18,10 +20,12 @@ const ROLE_LABELS: Record<UserRole, string> = {
   doctor: 'แพทย์ (Doctor)',
   approver: 'แพทย์ผู้อนุมัติ (Approver)',
   nurse: 'พยาบาล (Nurse)',
-  pharmacist: 'เภสัชกร / แอดมิน (Pharmacist)',
+  pharmacist: 'เภสัชกร (Pharmacist)',
+  admin: 'แอดมิน (Admin)',
 };
 
-export function UsersView({ db, onRequestMutation }: UsersViewProps) {
+export function UsersView({ db, currentUser, onRequestMutation }: UsersViewProps) {
+  const viewerIsAdmin = isAdminRole(currentUser.role);
   const [showAdd, setShowAdd] = useState(false);
   const [userId, setUserId] = useState('');
   const [email, setEmail] = useState('');
@@ -257,6 +261,9 @@ export function UsersView({ db, onRequestMutation }: UsersViewProps) {
             <tbody>
               {db.users.map((u) => {
                 const hasLine = Boolean(u.line_id && u.line_id.startsWith('U'));
+                const targetIsAdmin = isAdminRole(u.role);
+                const canManageAccount = !targetIsAdmin || viewerIsAdmin;
+                const isSelf = u.user_id === currentUser.user_id;
                 return (
                   <tr key={u.user_id}>
                     <td className="mono" style={{ fontWeight: 600 }}>
@@ -267,7 +274,9 @@ export function UsersView({ db, onRequestMutation }: UsersViewProps) {
                     <td>
                       <span
                         className={`badge ${
-                          u.role === 'pharmacist'
+                          u.role === 'admin'
+                            ? 'badge-danger'
+                            : u.role === 'pharmacist'
                             ? 'badge-info'
                             : u.role === 'approver'
                             ? 'badge-warning'
@@ -275,8 +284,21 @@ export function UsersView({ db, onRequestMutation }: UsersViewProps) {
                             ? 'badge-success'
                             : 'badge-neutral'
                         }`}
+                        style={
+                          u.role === 'admin'
+                            ? {
+                                background: '#1e1b4b',
+                                color: '#fff',
+                                borderColor: '#1e1b4b',
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: 4,
+                              }
+                            : undefined
+                        }
                       >
-                        {ROLE_LABELS[u.role]}
+                        {u.role === 'admin' && <ShieldCheck size={12} />}
+                        {ROLE_LABELS[u.role] || u.role}
                       </span>
                     </td>
                     <td>
@@ -338,23 +360,62 @@ export function UsersView({ db, onRequestMutation }: UsersViewProps) {
                             {u.role === 'approver' ? 'ยกเลิกผู้อนุมัติ' : 'ตั้งเป็นผู้อนุมัติ'}
                           </button>
                         )}
-                        <button
-                          type="button"
-                          className="btn btn-sm"
-                          onClick={() => {
-                            setResetTarget(u);
-                            setNewPassword('');
-                          }}
-                        >
-                          <KeyRound size={14} /> รหัสผ่าน
-                        </button>
-                        <button
-                          type="button"
-                          className={`btn btn-sm ${!u.active && hasLine ? 'btn-primary' : ''}`}
-                          onClick={() => toggleActive(u)}
-                        >
-                          {u.active ? 'ปิดใช้งาน' : hasLine ? 'อนุมัติ' : 'เปิดใช้งาน'}
-                        </button>
+                        {viewerIsAdmin && (u.role === 'pharmacist' || u.role === 'admin') && !isSelf && (
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => {
+                              const nextRole: UserRole = u.role === 'admin' ? 'pharmacist' : 'admin';
+                              onRequestMutation({
+                                title:
+                                  nextRole === 'admin'
+                                    ? 'ตั้งเป็นแอดมิน (Admin)'
+                                    : 'ลดสิทธิ์เป็นเภสัชกรทั่วไป',
+                                actionDescription: `เปลี่ยนบทบาทของ ${u.name} (${u.user_id}) เป็น ${ROLE_LABELS[nextRole]}`,
+                                targetSheet: `Users (${u.user_id})`,
+                                affectedCount: 1,
+                                detailLines:
+                                  nextRole === 'admin'
+                                    ? ['สิทธิ์แอดมินจะสามารถมองเห็นปุ่มเปิด Google Sheet และจัดการสิทธิ์แอดมินได้']
+                                    : ['จะซ่อนปุ่มเปิด Google Sheet จากบัญชีนี้'],
+                                execute: async () => {
+                                  await updateUserAccount({
+                                    user_id: u.user_id,
+                                    role: nextRole,
+                                  });
+                                },
+                              });
+                            }}
+                          >
+                            {u.role === 'admin' ? 'ยกเลิกแอดมิน' : 'ตั้งเป็นแอดมิน'}
+                          </button>
+                        )}
+                        {canManageAccount && (
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => {
+                              setResetTarget(u);
+                              setNewPassword('');
+                            }}
+                          >
+                            <KeyRound size={14} /> รหัสผ่าน
+                          </button>
+                        )}
+                        {canManageAccount && !isSelf && (
+                          <button
+                            type="button"
+                            className={`btn btn-sm ${!u.active && hasLine ? 'btn-primary' : ''}`}
+                            onClick={() => toggleActive(u)}
+                          >
+                            {u.active ? 'ปิดใช้งาน' : hasLine ? 'อนุมัติ' : 'เปิดใช้งาน'}
+                          </button>
+                        )}
+                        {!canManageAccount && (
+                          <span style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
+                            จัดการได้เฉพาะแอดมิน
+                          </span>
+                        )}
                       </div>
                     </td>
                   </tr>
@@ -419,7 +480,10 @@ export function UsersView({ db, onRequestMutation }: UsersViewProps) {
                       <option value="doctor">แพทย์ (เห็นเฉพาะใบของตัวเอง)</option>
                       <option value="approver">แพทย์ผู้อนุมัติ (อนุมัติใบขอใช้ยาต่อทุกใบ)</option>
                       <option value="nurse">พยาบาล (กรอกแทนแพทย์ได้ทุกใบ)</option>
-                      <option value="pharmacist">เภสัชกร (แอดมิน/ประเมินทุกใบ)</option>
+                      <option value="pharmacist">เภสัชกร (สร้าง/ประเมินทุกใบ)</option>
+                      {viewerIsAdmin && (
+                        <option value="admin">แอดมิน (สิทธิ์เต็ม + เปิด Google Sheet)</option>
+                      )}
                     </select>
                   </div>
                   <div className="field col-12">

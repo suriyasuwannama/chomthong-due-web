@@ -1,6 +1,6 @@
 import { AlertCircle, ArrowLeft, Clock, FlaskConical, Save, Send } from 'lucide-react';
 import { useMemo, useState } from 'react';
-import { DEESCALATE_CONFIRM_REASONS } from '../types/due';
+import { DEESCALATE_CONFIRM_REASONS, isPharmacistLike } from '../types/due';
 import type {
   DatabaseSnapshot,
   DeEscalateActionType,
@@ -79,7 +79,7 @@ export function DeEscalateView({
     const cultures = db.cultures.filter((c) => visitDueIds.has(c.due_id));
     const canEdit =
       draft.status !== 'not_needed' &&
-      (currentUser.role === 'pharmacist' ||
+      (isPharmacistLike(currentUser.role) ||
         currentUser.role === 'nurse' ||
         ((currentUser.role === 'doctor' || currentUser.role === 'approver') &&
           parent?.doctor_id === currentUser.user_id));

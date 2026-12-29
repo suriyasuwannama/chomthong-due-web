@@ -1,7 +1,7 @@
 import { AlertCircle, Bell, CheckCircle2, Clock, FilePlus2, Loader2, Search, Trash2, X } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { ThaiDateInput } from './ThaiDateInput';
-import { DRUG_LIST, INTERVAL_OPTIONS, WARD_LIST } from '../types/due';
+import { DRUG_LIST, INTERVAL_OPTIONS, WARD_LIST, isPharmacistLike } from '../types/due';
 import type {
   DatabaseSnapshot,
   DoseUnit,
@@ -111,7 +111,7 @@ export function DueListView({
 
   const pendingDoseAckDues = useMemo(
     () =>
-      currentUser.role === 'pharmacist'
+      isPharmacistLike(currentUser.role)
         ? db.dues.filter((d) => d.fill_status !== 'deleted' && needsPharmacistDoseAck(d))
         : [],
     [db.dues, currentUser.role]
@@ -521,7 +521,7 @@ export function DueListView({
 
   return (
     <div>
-      {currentUser.role === 'pharmacist' && pendingDoseAckDues.length > 0 && (() => {
+      {isPharmacistLike(currentUser.role) && pendingDoseAckDues.length > 0 && (() => {
         const adjustedCount = pendingDoseAckDues.filter((d) => d.dose_decision === 'adjusted').length;
         const confirmOutOfRangeCount = pendingDoseAckDues.length - adjustedCount;
         const showingOnlyAck = statusFilter === 'DOSE_ACK';
@@ -617,14 +617,14 @@ export function DueListView({
             <option value="PENDING">รอกรอก / ร่าง</option>
             <option value="OVERDUE">เกินกำหนด</option>
             <option value="FILLED">กรอกแล้ว</option>
-            {currentUser.role === 'pharmacist' && (
+            {isPharmacistLike(currentUser.role) && (
               <option value="DOSE_ACK">
                 รอเภสัชรับทราบขนาดยา ({pendingDoseAckDues.length})
               </option>
             )}
           </select>
 
-          {currentUser.role === 'pharmacist' && (
+          {isPharmacistLike(currentUser.role) && (
             <select
               id="filter-due-eval"
               className="select"
@@ -639,7 +639,7 @@ export function DueListView({
           )}
         </div>
 
-        {currentUser.role === 'pharmacist' && (
+        {isPharmacistLike(currentUser.role) && (
           <button
             id="btn-open-create-due"
             type="button"
@@ -670,7 +670,7 @@ export function DueListView({
           <div className="empty-state">
             <strong>ไม่พบรายการใบ DUE ตามเงื่อนไขที่เลือก</strong>
             <p>
-              {currentUser.role === 'pharmacist'
+              {isPharmacistLike(currentUser.role)
                 ? 'กดปุ่ม "สร้างใบ DUE ใหม่" ด้านบนเพื่อเริ่มต้นบันทึกการสั่งใช้ยาควบคุม'
                 : 'ยังไม่มีรายการใบ DUE ที่ค้างกรอกในขณะนี้'}
             </p>
@@ -688,7 +688,7 @@ export function DueListView({
                   <th>วันสั่ง / กำหนดกรอก</th>
                   <th>สถานะกรอก</th>
                   <th>ประเมิน (เภสัช)</th>
-                  {currentUser.role === 'pharmacist' && <th style={{ width: 60 }}>จัดการ</th>}
+                  {isPharmacistLike(currentUser.role) && <th style={{ width: 60 }}>จัดการ</th>}
                 </tr>
               </thead>
               <tbody>
@@ -779,7 +779,7 @@ export function DueListView({
                           </div>
                         )}
                       </td>
-                      {currentUser.role === 'pharmacist' && (
+                      {isPharmacistLike(currentUser.role) && (
                         <td>
                           <button
                             type="button"

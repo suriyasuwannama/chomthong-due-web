@@ -36,6 +36,7 @@ import {
   INTERVAL_OPTIONS,
   SPECIMEN_STATUS_OPTIONS,
   WARD_LIST,
+  isPharmacistLike,
 } from '../types/due';
 import type {
   ConsultRecord,
@@ -121,7 +122,7 @@ export function QuickDoctorView({
 }: QuickDoctorViewProps) {
   const isDocLike = currentUser.role === 'doctor' || currentUser.role === 'approver';
   const isApprover = currentUser.role === 'approver';
-  const isPharmacist = currentUser.role === 'pharmacist';
+  const isPharmacist = isPharmacistLike(currentUser.role);
 
   const dueMap = useMemo(() => new Map(db.dues.map((d) => [d.due_id, d])), [db.dues]);
   const patientMap = useMemo(() => new Map(db.patients.map((p) => [p.hn, p])), [db.patients]);

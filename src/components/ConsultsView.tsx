@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { appendSheetRows, serializeConsult, updateSheetRow } from '../services/sheetsDb';
+import { isPharmacistLike } from '../types/due';
 import type {
   ConsultRecord,
   ConsultStatus,
@@ -35,7 +36,7 @@ export function ConsultsView({
   onRequestMutation,
 }: ConsultsViewProps) {
   const isDocLike = currentUser.role === 'doctor' || currentUser.role === 'approver';
-  const isPharmacist = currentUser.role === 'pharmacist';
+  const isPharmacist = isPharmacistLike(currentUser.role);
 
   const dueMap = useMemo(() => new Map(db.dues.map((d) => [d.due_id, d])), [db.dues]);
   const patientMap = useMemo(() => new Map(db.patients.map((p) => [p.hn, p])), [db.patients]);
@@ -50,7 +51,7 @@ export function ConsultsView({
   );
 
   const activePharmacists = useMemo(
-    () => db.users.filter((u) => u.active && u.role === 'pharmacist'),
+    () => db.users.filter((u) => u.active && isPharmacistLike(u.role)),
     [db.users]
   );
 

@@ -109,7 +109,9 @@ export function LiffRegisterView({
   };
 
   const roleThai = (r: string) =>
-    r === 'pharmacist'
+    r === 'admin'
+      ? 'แอดมิน (Admin)'
+      : r === 'pharmacist'
       ? 'เภสัชกร'
       : r === 'approver'
       ? 'แพทย์ผู้อนุมัติ'

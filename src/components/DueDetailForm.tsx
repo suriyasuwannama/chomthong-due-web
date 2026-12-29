@@ -26,6 +26,7 @@ import {
   SPECIMEN_STATUS_OPTIONS,
   SPECIMEN_TYPES,
   WARD_LIST,
+  isPharmacistLike,
 } from '../types/due';
 import type {
   ConsultRecord,
@@ -378,12 +379,12 @@ export function DueDetailForm({
   );
 
   const canFillDoctorSection =
-    currentUser.role === 'pharmacist' ||
+    isPharmacistLike(currentUser.role) ||
     currentUser.role === 'nurse' ||
     ((currentUser.role === 'doctor' || currentUser.role === 'approver') &&
       due.doctor_id === currentUser.user_id);
 
-  const isPharmacist = currentUser.role === 'pharmacist';
+  const isPharmacist = isPharmacistLike(currentUser.role);
 
   // Automatic CrCl calculation (Cockcroft-Gault with IBW/AdjBW or Bedside Schwartz for ped)
   const autoCrCl = useMemo(
@@ -419,7 +420,7 @@ export function DueDetailForm({
 
   // Pharmacist Note / Consult 2-way state
   const activePharmacists = useMemo(
-    () => db.users.filter((u) => u.active && u.role === 'pharmacist'),
+    () => db.users.filter((u) => u.active && isPharmacistLike(u.role)),
     [db.users]
   );
   const activeDoctorsAndApprovers = useMemo(
@@ -434,7 +435,7 @@ export function DueDetailForm({
     [db.consults, due.due_id]
   );
   const [consultPharmacistId, setConsultPharmacistId] = useState(
-    currentUser.role === 'pharmacist' ? currentUser.user_id : activePharmacists[0]?.user_id || ''
+    isPharmacistLike(currentUser.role) ? currentUser.user_id : activePharmacists[0]?.user_id || ''
   );
   const [consultDoctorId, setConsultDoctorId] = useState(due.doctor_id);
   const [consultMessage, setConsultMessage] = useState('');

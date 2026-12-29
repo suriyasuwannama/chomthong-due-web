@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { ThaiDateInput } from './ThaiDateInput';
+import { isPharmacistLike } from '../types/due';
 import type {
   ContinuationRecord,
   ContinuationReviewAction,
@@ -64,7 +65,7 @@ export function ContinuationView({
   onRequestMutation,
 }: ContinuationViewProps) {
   const isApprover = currentUser.role === 'approver';
-  const isPharmacist = currentUser.role === 'pharmacist';
+  const isPharmacist = isPharmacistLike(currentUser.role);
   const isNurse = currentUser.role === 'nurse';
 
   const [statusFilter, setStatusFilter] = useState(isApprover ? 'PENDING_APPROVAL' : 'ACTIVE');
