@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { QuickCreateDueForm } from './QuickCreateDueForm';
+import { ThaiDateInput } from './ThaiDateInput';
 import {
   appendSheetRows,
   batchUpdateRanges,
@@ -1699,13 +1700,12 @@ export function QuickDoctorView({
                       <label style={{ fontSize: '0.82rem', fontWeight: 700, color: '#92400e' }}>
                         วันที่หยุดยาเดิม ({parent?.drug || 'ยาควบคุม'}) <span className="req-star">*</span>
                       </label>
-                      <input
+                      <ThaiDateInput
                         className="input"
-                        type="date"
                         min={parentBaseStart || undefined}
                         value={stopDateVal}
-                        onChange={(e) =>
-                          setCtStopDates((prev) => ({ ...prev, [rec.cont_id]: e.target.value }))
+                        onChange={(val) =>
+                          setCtStopDates((prev) => ({ ...prev, [rec.cont_id]: val }))
                         }
                       />
                     </div>

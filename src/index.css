@@ -1248,3 +1248,146 @@ input[type='date'].input {
   border: 1px solid #fecaca;
 }
 
+/* Thai Buddhist Era Date Input (DD/MM/BBBB) */
+.thai-date-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 100%;
+}
+
+.thai-date-wrap > input {
+  width: 100%;
+}
+
+.thai-date-btn {
+  position: absolute;
+  right: 6px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 26px;
+  height: 26px;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  border-radius: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  padding: 0;
+}
+
+.thai-date-btn:hover:not(:disabled) {
+  background: var(--bg-muted);
+  color: var(--brand-primary);
+}
+
+.thai-date-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.thai-date-popover {
+  position: fixed;
+  z-index: 9999;
+  width: 286px;
+  background: #ffffff;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  box-shadow: 0 12px 28px rgba(15, 23, 42, 0.18);
+  padding: 10px;
+  user-select: none;
+}
+
+.thai-date-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+}
+
+.thai-date-title {
+  font-size: 0.9rem;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.thai-date-nav {
+  width: 28px;
+  height: 28px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  border-radius: var(--radius-sm);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  color: var(--text-secondary);
+}
+
+.thai-date-nav:hover {
+  background: var(--bg-muted);
+  color: var(--brand-primary);
+}
+
+.thai-date-weekdays {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  text-align: center;
+  font-size: 0.74rem;
+  font-weight: 600;
+  color: var(--text-muted);
+  margin-bottom: 4px;
+}
+
+.thai-date-grid {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  gap: 2px;
+}
+
+.thai-date-cell {
+  height: 32px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  font-size: 0.84rem;
+  color: var(--text-primary);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.thai-date-cell:hover:not(:disabled) {
+  background: #f0fdfa;
+  color: var(--brand-primary);
+}
+
+.thai-date-cell.today {
+  border-color: var(--brand-primary);
+  font-weight: 700;
+}
+
+.thai-date-cell.selected {
+  background: var(--brand-primary);
+  color: #ffffff;
+  font-weight: 700;
+}
+
+.thai-date-cell:disabled {
+  color: #cbd5e1;
+  cursor: not-allowed;
+}
+
+.thai-date-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+

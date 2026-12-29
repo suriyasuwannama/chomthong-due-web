@@ -1,5 +1,6 @@
 import { AlertCircle, Bell, CheckCircle2, Clock, FilePlus2, Loader2, Search, Trash2, X } from 'lucide-react';
 import { useMemo, useState } from 'react';
+import { ThaiDateInput } from './ThaiDateInput';
 import { DRUG_LIST, INTERVAL_OPTIONS, WARD_LIST } from '../types/due';
 import type {
   DatabaseSnapshot,
@@ -1008,12 +1009,11 @@ export function DueListView({
                     <label htmlFor="create-order-date">
                       วันสั่งยา (order_date) <span className="req-star">*</span>
                     </label>
-                    <input
+                    <ThaiDateInput
                       id="create-order-date"
                       className="input"
-                      type="date"
                       value={orderDate}
-                      onChange={(e) => handleOrderDateChange(e.target.value)}
+                      onChange={handleOrderDateChange}
                       required
                     />
                     <span className="field-hint">
@@ -1023,12 +1023,11 @@ export function DueListView({
 
                   <div className="field col-6">
                     <label htmlFor="create-start-date">วันเริ่มใช้ยา (start_date)</label>
-                    <input
+                    <ThaiDateInput
                       id="create-start-date"
                       className="input"
-                      type="date"
                       value={startDate}
-                      onChange={(e) => setStartDate(e.target.value)}
+                      onChange={setStartDate}
                     />
                     <span className="field-hint">
                       กำหนดส่งใบ DUE (+3 วัน): <strong>{formatThaiDate(addDays(startDate || orderDate, 3))}</strong> • De-escalate (+6 วัน) • ขอใช้ยาต่อ (วันที่ 8, 14, 21...)

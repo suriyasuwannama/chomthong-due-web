@@ -1,5 +1,6 @@
 import { AlertCircle, CheckCircle2, FilePlus2, Loader2, RotateCcw, Search } from 'lucide-react';
 import { useMemo, useState } from 'react';
+import { ThaiDateInput } from './ThaiDateInput';
 import {
   appendSheetRows,
   lookupPatientByHn,
@@ -593,28 +594,26 @@ export function QuickCreateDueForm({
 
           <div className="field col-6">
             <label htmlFor="quick-create-odate">วันที่สั่งยา</label>
-            <input
+            <ThaiDateInput
               id="quick-create-odate"
               className="input"
-              type="date"
               required
               value={orderDate}
-              onChange={(e) => {
-                setOrderDate(e.target.value);
-                setStartDate(e.target.value);
+              onChange={(val) => {
+                setOrderDate(val);
+                setStartDate(val);
               }}
             />
           </div>
 
           <div className="field col-6">
             <label htmlFor="quick-create-sdate">วันเริ่มใช้ยา</label>
-            <input
+            <ThaiDateInput
               id="quick-create-sdate"
               className="input"
-              type="date"
               required
               value={startDate}
-              onChange={(e) => setStartDate(e.target.value)}
+              onChange={setStartDate}
             />
           </div>
         </div>

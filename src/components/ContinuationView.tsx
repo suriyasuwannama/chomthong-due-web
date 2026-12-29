@@ -12,6 +12,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { useMemo, useState } from 'react';
+import { ThaiDateInput } from './ThaiDateInput';
 import type {
   ContinuationRecord,
   ContinuationReviewAction,
@@ -880,14 +881,13 @@ export function ContinuationView({
                       <label htmlFor="cont-stop-date" style={{ fontWeight: 700, color: '#92400e' }}>
                         วันที่หยุดยาเดิม ({parent?.drug || 'ยาควบคุม'}) <span className="req-star">*</span>
                       </label>
-                      <input
+                      <ThaiDateInput
                         id="cont-stop-date"
                         className="input"
-                        type="date"
                         disabled={!canEditRequest}
                         min={parentBaseStart || undefined}
                         value={stopDateInput}
-                        onChange={(e) => setStopDateInput(e.target.value)}
+                        onChange={setStopDateInput}
                         required
                       />
                     </div>

@@ -14,6 +14,7 @@ import {
   X,
 } from 'lucide-react';
 import { useMemo, useState } from 'react';
+import { ThaiDateInput } from './ThaiDateInput';
 import {
   DIALYSIS_OPTIONS,
   DRUG_LIST,
@@ -1461,13 +1462,12 @@ export function DueDetailForm({
                   <label htmlFor="due-start-date-edit" style={{ fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
                     เริ่มยา:
                   </label>
-                  <input
+                  <ThaiDateInput
                     id="due-start-date-edit"
                     className="input"
                     style={{ width: 155, padding: '4px 8px', fontSize: '0.84rem' }}
-                    type="date"
                     value={form.start_date || form.order_date}
-                    onChange={(e) => setForm({ ...form, start_date: e.target.value })}
+                    onChange={(val) => setForm({ ...form, start_date: val })}
                   />
                   {startDateDirty && (
                     <button
@@ -2893,13 +2893,12 @@ export function DueDetailForm({
           <div className="form-grid">
             <div className="field col-4">
               <label htmlFor="eval-stop-date">วันหยุดยา (stop_date)</label>
-              <input
+              <ThaiDateInput
                 id="eval-stop-date"
                 className="input"
-                type="date"
                 disabled={!isPharmacist}
                 value={form.stop_date}
-                onChange={(e) => setForm({ ...form, stop_date: e.target.value })}
+                onChange={(val) => setForm({ ...form, stop_date: val })}
               />
               <span className="field-hint">
                 ระยะเวลาใช้ยา: <strong>{liveDaysOfUse ? `${liveDaysOfUse} วัน` : 'ยังใช้ยาอยู่'}</strong>
@@ -3555,27 +3554,25 @@ export function DueDetailForm({
                 <div className="form-grid">
                   <div className="field col-6">
                     <label htmlFor="add-visit-order-date">วันที่สั่งยา (order_date)</label>
-                    <input
+                    <ThaiDateInput
                       id="add-visit-order-date"
                       className="input"
-                      type="date"
                       required
                       value={addVisitOrderDate}
-                      onChange={(e) => {
-                        setAddVisitOrderDate(e.target.value);
-                        setAddVisitStartDate(e.target.value);
+                      onChange={(val) => {
+                        setAddVisitOrderDate(val);
+                        setAddVisitStartDate(val);
                       }}
                     />
                   </div>
                   <div className="field col-6">
                     <label htmlFor="add-visit-start-date">วันเริ่มใช้ยา (start_date)</label>
-                    <input
+                    <ThaiDateInput
                       id="add-visit-start-date"
                       className="input"
-                      type="date"
                       required
                       value={addVisitStartDate}
-                      onChange={(e) => setAddVisitStartDate(e.target.value)}
+                      onChange={setAddVisitStartDate}
                     />
                   </div>
                 </div>
