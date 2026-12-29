@@ -21,9 +21,18 @@ import type {
   PendingMutation,
   UserRecord,
 } from '../types/due';
-import { appendSheetRows, serializeContinuation, updateSheetRow } from '../services/sheetsDb';
 import {
+  appendSheetRows,
+  batchUpdateRanges,
+  serializeContinuation,
+  serializeDeEscalate,
+  serializeDue,
+  updateSheetRow,
+} from '../services/sheetsDb';
+import {
+  computeDaysOfUse,
   diffDays,
+  findSubFormsToCancelOnStop,
   formatRegimenSummary,
   formatThaiDate,
   generateNextId,
@@ -60,6 +69,7 @@ export function ContinuationView({
   const [statusFilter, setStatusFilter] = useState(isApprover ? 'PENDING_APPROVAL' : 'ACTIVE');
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [draft, setDraft] = useState<ContinuationRecord | null>(null);
+  const [stopDateInput, setStopDateInput] = useState(todayBkk());
   const [error, setError] = useState('');
 
   const dueMap = useMemo(() => new Map(db.dues.map((d) => [d.due_id, d])), [db.dues]);
@@ -228,6 +238,7 @@ export function ContinuationView({
       ...rec,
       review_day: defaultDay || String(scheduledDay),
     });
+    setStopDateInput(parent?.stop_date || todayBkk());
     setError('');
   };
 
@@ -265,8 +276,33 @@ export function ContinuationView({
         (isSelfApproving && draft.review_action === 'confirm_continue'));
 
     const scheduledDay = getContinuationDayNumber(draft.round_no);
+    const isStopOrSwitch =
+      draft.review_action === 'stop' ||
+      draft.review_action === 'switch_iv' ||
+      draft.review_action === 'switch_po';
+    const parentBaseStart = parent ? parent.start_date || parent.order_date : '';
+    const liveStopDays =
+      isStopOrSwitch && stopDateInput
+        ? computeDaysOfUse(parentBaseStart, stopDateInput)
+        : '';
+    const stopCascadePreview =
+      isStopOrSwitch && stopDateInput
+        ? findSubFormsToCancelOnStop(
+            draft.due_id,
+            stopDateInput,
+            db.deEscalates,
+            db.continuations,
+            { startDate: parentBaseStart, excludeContId: draft.cont_id }
+          )
+        : { deEscalatesToCancel: [], continuationsToCancel: [] };
+    const hasActiveDeEsc = db.deEscalates.some(
+      (d) => d.due_id === draft.due_id && (d.status === 'pending' || d.status === 'draft')
+    );
 
     const handleActionSelect = (action: Exclude<ContinuationReviewAction, ''>) => {
+      if ((action === 'stop' || action === 'switch_iv' || action === 'switch_po') && !stopDateInput) {
+        setStopDateInput(parent?.stop_date || todayBkk());
+      }
       setDraft((prev) =>
         prev
           ? {
@@ -287,6 +323,12 @@ export function ContinuationView({
 
     const handleSaveRequest = (submitMode: 'draft' | 'submit') => {
       setError('');
+      const willStopDrug =
+        submitMode === 'submit' &&
+        (draft.review_action === 'stop' ||
+          draft.review_action === 'switch_iv' ||
+          draft.review_action === 'switch_po');
+
       if (submitMode === 'submit') {
         if (!draft.review_action) {
           setError('กรุณาเลือกแนวทางการรักษา (ยืนยันใช้ยาต่อ / เปลี่ยนเป็นยาฉีด / เปลี่ยนเป็นยากิน / หยุด)');
@@ -295,6 +337,18 @@ export function ContinuationView({
         if (draft.review_action === 'confirm_continue' && !draft.confirm_tx_type) {
           setError('กรณีเลือก "ยืนยัน โดยเห็นว่า" กรุณาเลือก Empirical Tx หรือ Specific Tx');
           return;
+        }
+        if (willStopDrug) {
+          if (!stopDateInput.trim()) {
+            setError('กรุณาระบุ "วันที่หยุดยาเดิม" ก่อนบันทึกผล');
+            return;
+          }
+          if (parentBaseStart && stopDateInput < parentBaseStart) {
+            setError(
+              `วันที่หยุดยา (${formatThaiDate(stopDateInput)}) ต้องไม่ก่อนวันเริ่มใช้ยา (${formatThaiDate(parentBaseStart)})`
+            );
+            return;
+          }
         }
       }
 
@@ -319,7 +373,7 @@ export function ContinuationView({
             nextApprovedAt = '';
           }
         } else {
-          // switch_iv / switch_po / stop -> no approver gate needed
+          // switch_iv / switch_po / stop -> no approver gate needed, ends parent DUE
           nextStatus = 'filled';
           nextApprovalStatus = 'not_required';
           nextApprovedBy = '';
@@ -339,6 +393,71 @@ export function ContinuationView({
         updated_at: now,
       };
 
+      const cascadeUpdates: Array<{
+        tabName: 'DUE' | 'DeEscalate' | 'Continuation';
+        keyValue: string;
+        rowValues: string[];
+      }> = [
+        {
+          tabName: 'Continuation',
+          keyValue: draft.cont_id,
+          rowValues: serializeContinuation(updated),
+        },
+      ];
+
+      let canceledDeCount = 0;
+      let canceledContCount = 0;
+      let syncedDaysOfUse = '';
+
+      if (willStopDrug && parent) {
+        syncedDaysOfUse = computeDaysOfUse(parentBaseStart, stopDateInput);
+        cascadeUpdates.push({
+          tabName: 'DUE',
+          keyValue: parent.due_id,
+          rowValues: serializeDue({
+            ...parent,
+            stop_date: stopDateInput,
+            days_of_use: syncedDaysOfUse,
+            updated_by: currentUser.user_id,
+            updated_at: now,
+          }),
+        });
+
+        const toCancel = findSubFormsToCancelOnStop(
+          parent.due_id,
+          stopDateInput,
+          db.deEscalates,
+          db.continuations,
+          { startDate: parentBaseStart, excludeContId: draft.cont_id }
+        );
+        for (const de of toCancel.deEscalatesToCancel) {
+          canceledDeCount += 1;
+          cascadeUpdates.push({
+            tabName: 'DeEscalate',
+            keyValue: de.deesc_id,
+            rowValues: serializeDeEscalate({
+              ...de,
+              status: 'not_needed',
+              updated_by: currentUser.user_id,
+              updated_at: now,
+            }),
+          });
+        }
+        for (const ct of toCancel.continuationsToCancel) {
+          canceledContCount += 1;
+          cascadeUpdates.push({
+            tabName: 'Continuation',
+            keyValue: ct.cont_id,
+            rowValues: serializeContinuation({
+              ...ct,
+              status: 'not_needed',
+              updated_by: currentUser.user_id,
+              updated_at: now,
+            }),
+          });
+        }
+      }
+
       const actionLabel = draft.review_action ? REVIEW_ACTION_LABELS[draft.review_action] : '-';
       const txLabel =
         draft.review_action === 'confirm_continue' && draft.confirm_tx_type
@@ -352,26 +471,42 @@ export function ContinuationView({
           ? 'ยืนยันส่งใบขอใช้ยาต่อให้ผู้อนุมัติ'
           : isSelfApproving && draft.review_action === 'confirm_continue'
           ? `ยืนยันบันทึกและ${nextStatus === 'approved' ? 'อนุมัติ' : 'ไม่อนุมัติ'}การใช้ยาต่อ`
-          : 'ยืนยันบันทึกผล Review treatment';
+          : 'ยืนยันบันทึกผลและหยุดยาในใบ DUE';
+
+      const targetTabs = Array.from(new Set(cascadeUpdates.map((u) => u.tabName)));
 
       onRequestMutation({
         title,
         actionDescription: `บันทึก Review treatment ${draft.round_no} (Day ${draft.review_day || scheduledDay}) — ${parent?.drug || ''} (HN ${parent?.hn || ''})`,
-        targetSheet: `Continuation (${draft.cont_id})`,
-        affectedCount: 1,
+        targetSheet: targetTabs.length > 1 ? targetTabs.join(', ') : `Continuation (${draft.cont_id})`,
+        affectedCount: cascadeUpdates.length,
         detailLines: [
           `แนวทางที่เลือก: ${actionLabel}${txLabel}`,
+          ...(willStopDrug
+            ? [
+                `วันหยุดยา: ${formatThaiDate(stopDateInput)}${syncedDaysOfUse ? ` (รวมใช้ยา ${syncedDaysOfUse} วัน)` : ''} — บันทึกลงใบ DUE ${parent?.due_id || ''} และสิ้นสุดการขอใช้ยาต่อเนื่อง`,
+              ]
+            : []),
+          ...(canceledDeCount > 0
+            ? ['หยุดยาก่อนครบ 6 วัน → ปรับใบ De-escalate เป็น "ไม่ต้องทำ (not_needed)" อัตโนมัติ']
+            : willStopDrug && hasActiveDeEsc
+            ? ['หยุดยาหลังครบ 6 วัน → คงใบ De-escalate ของใบ DUE นี้ไว้ตามเกณฑ์']
+            : []),
+          ...(canceledContCount > 0
+            ? [`ปิดใบขอใช้ยาต่อเนื่องรอบอื่นที่ค้างอยู่ ${canceledContCount} ใบ เป็น "ไม่ต้องทำ"`]
+            : []),
           ...(draft.continue_reason.trim() ? [`หมายเหตุ: ${draft.continue_reason.trim()}`] : []),
           ...(nextStatus === 'pending_approval'
             ? [`ส่งต่อให้แพทย์ผู้อนุมัติ (${approverNames}) พิจารณาอนุมัติ`]
             : []),
           ...(nextStatus === 'approved' ? [`สถานะ: อนุมัติแล้วโดย ${currentUser.name}`] : []),
-          ...(nextStatus === 'filled'
-            ? ['สถานะ: บันทึกเรียบร้อย (ไม่ต้องรออนุมัติใช้ยาเดิมต่อ — แจ้งเตือนเภสัชกรติดตามการเปลี่ยน/หยุดยา)']
-            : []),
         ],
         execute: async () => {
-          await updateSheetRow('Continuation', draft.cont_id, serializeContinuation(updated));
+          if (cascadeUpdates.length > 1) {
+            await batchUpdateRanges(cascadeUpdates);
+          } else {
+            await updateSheetRow('Continuation', draft.cont_id, serializeContinuation(updated));
+          }
           setSelectedId(null);
           setDraft(null);
         },
@@ -727,6 +862,57 @@ export function ContinuationView({
                   </label>
                 ))}
               </div>
+
+              {isStopOrSwitch && (
+                <div
+                  style={{
+                    background: '#fffbeb',
+                    border: '1px solid #fde68a',
+                    borderRadius: 'var(--radius-sm)',
+                    padding: '12px 14px',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 8,
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+                    <div className="field" style={{ flex: '0 1 220px', margin: 0 }}>
+                      <label htmlFor="cont-stop-date" style={{ fontWeight: 700, color: '#92400e' }}>
+                        วันที่หยุดยาเดิม ({parent?.drug || 'ยาควบคุม'}) <span className="req-star">*</span>
+                      </label>
+                      <input
+                        id="cont-stop-date"
+                        className="input"
+                        type="date"
+                        disabled={!canEditRequest}
+                        min={parentBaseStart || undefined}
+                        value={stopDateInput}
+                        onChange={(e) => setStopDateInput(e.target.value)}
+                        required
+                      />
+                    </div>
+                    {liveStopDays && (
+                      <div style={{ fontSize: '0.86rem', color: '#78350f', paddingTop: 18 }}>
+                        ระยะเวลาใช้ยาทั้งหมด: <strong>{liveStopDays} วัน</strong>{' '}
+                        (เริ่ม {formatThaiDate(parentBaseStart)})
+                      </div>
+                    )}
+                  </div>
+                  <div style={{ fontSize: '0.8rem', color: '#92400e' }}>
+                    • เมื่อบันทึก ระบบจะนำวันที่หยุดยานี้ไปใส่ในใบ DUE ({draft.due_id}) อัตโนมัติ ถือว่าใบ DUE นี้สิ้นสุดลง และไม่ต้องขอใช้ยาต่อเนื่องอีก
+                    {stopCascadePreview.deEscalatesToCancel.length > 0 && (
+                      <div>
+                        • หยุดยาก่อนครบ 6 วัน → ระบบจะปิดใบ De-escalate ที่ค้างอยู่เป็น &ldquo;ไม่ต้องทำ&rdquo; อัตโนมัติ
+                      </div>
+                    )}
+                    {stopCascadePreview.deEscalatesToCancel.length === 0 && hasActiveDeEsc && (
+                      <div>
+                        • หยุดยาตั้งแต่ครบ 6 วันขึ้นไป → ระบบจะยังคงใบ De-escalate ของใบ DUE นี้ไว้ให้ตามเกณฑ์
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
 
               <div className="field">
                 <label htmlFor="cont-reason">หมายเหตุ</label>

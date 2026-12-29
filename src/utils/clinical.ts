@@ -485,24 +485,23 @@ export function getMissingContinuationRounds(
   existingContinuations: ContinuationRecord[],
   today = todayBkk()
 ): Array<{ round_no: number; due_date: string; day_no: number }> {
-  if (due.fill_status === 'deleted') return [];
+  // Once a DUE has a stop_date (stopped or switched), the DUE is ended — never request further continuations
+  if (due.fill_status === 'deleted' || Boolean(due.stop_date)) return [];
   const baseDate = due.start_date || due.order_date;
   if (!baseDate) return [];
 
   const forDue = existingContinuations.filter((c) => c.due_id === due.due_id && c.status !== 'deleted');
   const existingRounds = new Set(forDue.map((c) => c.round_no));
 
-  const endBoundary = due.stop_date || today;
-  const elapsed = diffDays(baseDate, endBoundary);
+  const elapsed = diffDays(baseDate, today);
   if (elapsed === null) return [];
 
   // Rounds due at Day 8 (round 1), Day 14 (round 2), Day 21 (round 3), Day 28 (round 4)...
-  // Create a round once we reach 1 day before its due date and drug is NOT stopped prior
+  // Create a round once we reach 1 day before its due date and drug is NOT stopped
   const missing: Array<{ round_no: number; due_date: string; day_no: number }> = [];
   for (let round = 1; round <= 12; round++) {
     const dayNo = getContinuationDayNumber(round);
     const roundDueDate = addDays(baseDate, dayNo);
-    if (due.stop_date && due.stop_date < roundDueDate) break;
     const triggerDate = addDays(roundDueDate, -1);
     if (today >= triggerDate) {
       if (!existingRounds.has(round)) {
@@ -515,27 +514,35 @@ export function getMissingContinuationRounds(
   return missing;
 }
 
+/**
+ * Determines which pending/draft sub-forms should be marked not_needed when a DUE is stopped:
+ * - De-escalate: ONLY cancel if stopped strictly BEFORE Day 6 (stopDate < deDeadline);
+ *   if stopped at or after Day 6, KEEP the De-escalate form active!
+ * - Continuation: cancel all other pending/draft rounds (excluding excludeContId if submitted from a Continuation form).
+ */
 export function findSubFormsToCancelOnStop(
   dueId: string,
   stopDate: string,
   deEscalates: DeEscalateRecord[],
-  continuations: ContinuationRecord[]
+  continuations: ContinuationRecord[],
+  options?: { startDate?: string; excludeContId?: string }
 ): {
   deEscalatesToCancel: DeEscalateRecord[];
   continuationsToCancel: ContinuationRecord[];
 } {
   if (!stopDate) return { deEscalatesToCancel: [], continuationsToCancel: [] };
-  const deEscalatesToCancel = deEscalates.filter(
-    (d) =>
-      d.due_id === dueId &&
-      (d.status === 'pending' || d.status === 'draft') &&
-      (!d.due_date || stopDate <= d.due_date)
-  );
+  const fallbackDeDeadline = options?.startDate ? addDays(options.startDate, 6) : '';
+  const deEscalatesToCancel = deEscalates.filter((d) => {
+    if (d.due_id !== dueId || (d.status !== 'pending' && d.status !== 'draft')) return false;
+    const deDeadline = d.due_date || fallbackDeDeadline;
+    // Cancel De-escalate ONLY if stopped before 6 days; keep if stopped on/after 6 days
+    return Boolean(deDeadline) && stopDate < deDeadline;
+  });
   const continuationsToCancel = continuations.filter(
     (c) =>
       c.due_id === dueId &&
-      (c.status === 'pending' || c.status === 'draft') &&
-      (!c.due_date || stopDate <= c.due_date)
+      c.cont_id !== options?.excludeContId &&
+      (c.status === 'pending' || c.status === 'draft')
   );
   return { deEscalatesToCancel, continuationsToCancel };
 }

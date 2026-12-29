@@ -20,6 +20,7 @@ import { useMemo, useState } from 'react';
 import { QuickCreateDueForm } from './QuickCreateDueForm';
 import {
   appendSheetRows,
+  batchUpdateRanges,
   serializeConsult,
   serializeContinuation,
   serializeDeEscalate,
@@ -64,6 +65,7 @@ import {
   defaultEvalIndication,
   diffDays,
   evaluateDoseAgainstRules,
+  findSubFormsToCancelOnStop,
   formatRegimenSummary,
   formatThaiDate,
   generateNextId,
@@ -212,6 +214,7 @@ export function QuickDoctorView({
   const [deError, setDeError] = useState<Record<string, string>>({});
 
   const [ctDrafts, setCtDrafts] = useState<Record<string, ContinuationRecord>>({});
+  const [ctStopDates, setCtStopDates] = useState<Record<string, string>>({});
   const [ctError, setCtError] = useState<Record<string, string>>({});
 
   const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
@@ -1407,6 +1410,16 @@ export function QuickDoctorView({
           const cultures = getVisitCultures(parent);
           const err = ctError[rec.cont_id] || '';
           const isSelfApproving = isApprover && parent?.doctor_id === currentUser.user_id;
+          const parentBaseStart = parent ? parent.start_date || parent.order_date : '';
+          const isStopOrSwitch =
+            d.review_action === 'stop' ||
+            d.review_action === 'switch_iv' ||
+            d.review_action === 'switch_po';
+          const stopDateVal = ctStopDates[rec.cont_id] ?? parent?.stop_date ?? todayBkk();
+          const liveStopDays =
+            isStopOrSwitch && stopDateVal
+              ? computeDaysOfUse(parentBaseStart, stopDateVal)
+              : '';
 
           const setRec = (patch: Partial<ContinuationRecord>) =>
             setCtDrafts((prev) => ({ ...prev, [rec.cont_id]: { ...d, ...patch } }));
@@ -1423,6 +1436,19 @@ export function QuickDoctorView({
                 [rec.cont_id]: 'กรุณาเลือก Empirical Tx หรือ Specific Tx',
               }));
               return;
+            }
+            if (isStopOrSwitch) {
+              if (!stopDateVal.trim()) {
+                setCtError((prev) => ({ ...prev, [rec.cont_id]: 'กรุณาระบุวันที่หยุดยาเดิม' }));
+                return;
+              }
+              if (parentBaseStart && stopDateVal < parentBaseStart) {
+                setCtError((prev) => ({
+                  ...prev,
+                  [rec.cont_id]: `วันที่หยุดยาต้องไม่ก่อนวันเริ่มยา (${formatThaiDate(parentBaseStart)})`,
+                }));
+                return;
+              }
             }
             const now = nowBkkIso();
             let nextStatus: ContinuationStatus = 'filled';
@@ -1451,16 +1477,103 @@ export function QuickDoctorView({
               updated_by: currentUser.user_id,
               updated_at: now,
             };
+
+            const cascadeUpdates: Array<{
+              tabName: 'DUE' | 'DeEscalate' | 'Continuation';
+              keyValue: string;
+              rowValues: string[];
+            }> = [
+              {
+                tabName: 'Continuation',
+                keyValue: d.cont_id,
+                rowValues: serializeContinuation(updated),
+              },
+            ];
+
+            let syncedDays = '';
+            let canceledDe = 0;
+            let canceledCont = 0;
+
+            if (isStopOrSwitch && parent) {
+              syncedDays = computeDaysOfUse(parentBaseStart, stopDateVal);
+              cascadeUpdates.push({
+                tabName: 'DUE',
+                keyValue: parent.due_id,
+                rowValues: serializeDue({
+                  ...parent,
+                  stop_date: stopDateVal,
+                  days_of_use: syncedDays,
+                  updated_by: currentUser.user_id,
+                  updated_at: now,
+                }),
+              });
+
+              const toCancel = findSubFormsToCancelOnStop(
+                parent.due_id,
+                stopDateVal,
+                db.deEscalates,
+                db.continuations,
+                { startDate: parentBaseStart, excludeContId: d.cont_id }
+              );
+              for (const de of toCancel.deEscalatesToCancel) {
+                canceledDe += 1;
+                cascadeUpdates.push({
+                  tabName: 'DeEscalate',
+                  keyValue: de.deesc_id,
+                  rowValues: serializeDeEscalate({
+                    ...de,
+                    status: 'not_needed',
+                    updated_by: currentUser.user_id,
+                    updated_at: now,
+                  }),
+                });
+              }
+              for (const ct of toCancel.continuationsToCancel) {
+                canceledCont += 1;
+                cascadeUpdates.push({
+                  tabName: 'Continuation',
+                  keyValue: ct.cont_id,
+                  rowValues: serializeContinuation({
+                    ...ct,
+                    status: 'not_needed',
+                    updated_by: currentUser.user_id,
+                    updated_at: now,
+                  }),
+                });
+              }
+            }
+
+            const targetTabs = Array.from(new Set(cascadeUpdates.map((u) => u.tabName)));
+
             onRequestMutation({
               title:
                 nextStatus === 'pending_approval'
                   ? 'ยืนยันส่งใบขอใช้ยาต่อให้ผู้อนุมัติ'
+                  : isStopOrSwitch
+                  ? 'ยืนยันบันทึกผลและหยุดยาในใบ DUE'
                   : 'ยืนยันบันทึกผล Review treatment',
               actionDescription: `Review treatment รอบ ${d.round_no} (Day ${d.review_day}) — ${parent?.drug || ''} (HN ${parent?.hn || ''})`,
-              targetSheet: `Continuation (${d.cont_id})`,
-              affectedCount: 1,
+              targetSheet: targetTabs.length > 1 ? targetTabs.join(', ') : `Continuation (${d.cont_id})`,
+              affectedCount: cascadeUpdates.length,
+              detailLines: [
+                ...(isStopOrSwitch
+                  ? [
+                      `วันหยุดยา: ${formatThaiDate(stopDateVal)}${syncedDays ? ` (รวม ${syncedDays} วัน)` : ''} — บันทึกลงใบ DUE และสิ้นสุดการขอใช้ยาต่อเนื่อง`,
+                    ]
+                  : []),
+                ...(canceledDe > 0
+                  ? ['หยุดยาก่อน 6 วัน → ปิดใบ De-escalate เป็น "ไม่ต้องทำ" อัตโนมัติ']
+                  : []),
+                ...(canceledCont > 0
+                  ? [`ปิดใบขอใช้ยาต่อเนื่องรอบอื่น ${canceledCont} ใบ เป็น "ไม่ต้องทำ"`]
+                  : []),
+              ],
               execute: async () => {
-                await updateSheetRow('Continuation', d.cont_id, serializeContinuation(updated));
+                if (cascadeUpdates.length > 1) {
+                  await batchUpdateRanges(cascadeUpdates);
+                } else {
+                  await updateSheetRow('Continuation', d.cont_id, serializeContinuation(updated));
+                }
               },
             });
           };
@@ -1529,12 +1642,21 @@ export function QuickDoctorView({
                       type="radio"
                       name={`ct-act-${rec.cont_id}`}
                       checked={d.review_action === opt.val}
-                      onChange={() =>
+                      onChange={() => {
+                        if (
+                          (opt.val === 'stop' || opt.val === 'switch_iv' || opt.val === 'switch_po') &&
+                          !ctStopDates[rec.cont_id]
+                        ) {
+                          setCtStopDates((prev) => ({
+                            ...prev,
+                            [rec.cont_id]: parent?.stop_date || todayBkk(),
+                          }));
+                        }
                         setRec({
                           review_action: opt.val,
                           ...(opt.val !== 'confirm_continue' ? { confirm_tx_type: '' } : {}),
-                        })
-                      }
+                        });
+                      }}
                     />
                     <span>{opt.label}</span>
                   </label>
@@ -1561,6 +1683,39 @@ export function QuickDoctorView({
                   </div>
                 )}
 
+                {isStopOrSwitch && (
+                  <div
+                    style={{
+                      background: '#fffbeb',
+                      border: '1px solid #fde68a',
+                      borderRadius: 'var(--radius-sm)',
+                      padding: '10px 12px',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 6,
+                    }}
+                  >
+                    <div className="field" style={{ margin: 0 }}>
+                      <label style={{ fontSize: '0.82rem', fontWeight: 700, color: '#92400e' }}>
+                        วันที่หยุดยาเดิม ({parent?.drug || 'ยาควบคุม'}) <span className="req-star">*</span>
+                      </label>
+                      <input
+                        className="input"
+                        type="date"
+                        min={parentBaseStart || undefined}
+                        value={stopDateVal}
+                        onChange={(e) =>
+                          setCtStopDates((prev) => ({ ...prev, [rec.cont_id]: e.target.value }))
+                        }
+                      />
+                    </div>
+                    <div style={{ fontSize: '0.76rem', color: '#92400e' }}>
+                      {liveStopDays ? `รวมใช้ยา ${liveStopDays} วัน • ` : ''}
+                      จะบันทึกวันหยุดยาลงใบ DUE และสิ้นสุดการขอใช้ยาต่อเนื่องอัตโนมัติ
+                    </div>
+                  </div>
+                )}
+
                 <input
                   className="input"
                   placeholder="อาการทางคลินิก / ผลแล็บโดยสรุป (ถ้ามี)"
@@ -1579,6 +1734,8 @@ export function QuickDoctorView({
                     <Send size={14} />
                     {d.review_action === 'confirm_continue' && !isSelfApproving
                       ? 'ส่งขออนุมัติใช้ยาต่อ'
+                      : isStopOrSwitch
+                      ? 'บันทึกและหยุดยา'
                       : 'บันทึก Review treatment'}
                   </button>
                 </div>

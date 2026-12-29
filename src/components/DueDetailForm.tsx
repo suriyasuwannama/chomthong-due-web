@@ -365,9 +365,10 @@ export function DueDetailForm({
         due.due_id,
         form.stop_date,
         db.deEscalates,
-        db.continuations
+        db.continuations,
+        { startDate: form.start_date || form.order_date }
       ),
-    [due.due_id, form.stop_date, db.deEscalates, db.continuations]
+    [due.due_id, form.stop_date, form.start_date, form.order_date, db.deEscalates, db.continuations]
   );
 
   const activeOrganisms = useMemo(
